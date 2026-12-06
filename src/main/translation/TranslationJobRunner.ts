@@ -60,6 +60,7 @@ import {
   stripCrawlerNoise,
   validateTranslation,
 } from "../../core/index.js";
+import { resolveExecutionModeForProvider } from "../../core/aiProviderLimits.js";
 export { SAFETY_TRANSLATION_CONTEXT_PROMPT, isSafetyRefusalResponse };
 import type {
   DiscoveredCharacterEntity,
@@ -1019,8 +1020,8 @@ export class TranslationJobRunner {
   }
 
   public getAiAdapter(job?: { executionMode?: string; aiProvider?: AiProvider }): any {
-    if (job?.executionMode === "api") {
-      if (job.aiProvider === "deepseek" && this.dependencies.deepseekApi) {
+    if (resolveExecutionModeForProvider(job?.executionMode, job?.aiProvider) === "api") {
+      if (job?.aiProvider === "deepseek" && this.dependencies.deepseekApi) {
         return this.dependencies.deepseekApi;
       }
       if (this.dependencies.geminiApi) {
@@ -1724,6 +1725,7 @@ export class TranslationJobRunner {
     if (this.cancelRequests.has(job.id) || job.status === "cancelled") return;
     const controller = new AbortController();
     this.abortControllers.set(job.id, controller);
+    let usedWebBrowser = resolveExecutionModeForProvider(job.executionMode, job.aiProvider) !== "api";
     await this.prepareProviderLifecycle(job, controller.signal);
     if (this.shouldStop(job, controller.signal)) return;
     if (this.pauseRequests.has(job.id) || job.status === "paused") return;
@@ -1741,9 +1743,15 @@ export class TranslationJobRunner {
       if (this.shouldStop(job, controller.signal)) return;
       if (this.pauseRequests.has(job.id) || jobHasStatus(job, "paused")) return;
       if (segment.status === "completed") continue;
+      if (resolveExecutionModeForProvider(job.executionMode, job.aiProvider) !== "api") {
+        usedWebBrowser = true;
+      }
       if (!job.conversationInitialized) {
         await this.prepareProviderLifecycle(job, controller.signal);
         if (this.shouldStop(job, controller.signal)) return;
+        if (resolveExecutionModeForProvider(job.executionMode, job.aiProvider) !== "api") {
+          usedWebBrowser = true;
+        }
       }
       job.currentSegmentIndex = segment.index;
       const completed = await this.processSegment(job, segment, controller.signal);
@@ -1764,7 +1772,7 @@ export class TranslationJobRunner {
       translatedText: job.translatedText,
       job: this.publicJob(job),
     });
-    if (job.executionMode !== "api" && typeof this.dependencies.chatGpt.close === "function") {
+    if (usedWebBrowser && typeof this.dependencies.chatGpt.close === "function") {
       await this.dependencies.chatGpt.close().catch(() => undefined);
     }
   }
@@ -1786,8 +1794,9 @@ export class TranslationJobRunner {
     while (true) {
       if (this.shouldStop(job, signal)) return;
       const providerLabel = aiProviderLabel(job.aiProvider);
+      const activeMode = resolveExecutionModeForProvider(job.executionMode, job.aiProvider);
       try {
-        if (job.executionMode === "api") {
+        if (activeMode === "api") {
           const apiAdapter = this.getAiAdapter(job);
           const apiLabel = job.aiProvider === "deepseek" ? "DeepSeek API" : "Gemini API";
           this.logActivity(job, `Đang kiểm tra phiên ${apiLabel} trước khi dịch tiếp.`);
@@ -1835,7 +1844,7 @@ export class TranslationJobRunner {
         return;
       } catch (error) {
         if (this.shouldStop(job, signal) || isAbortError(error) || !segment) throw error;
-        if (job.executionMode === "api") throw error;
+        if (resolveExecutionModeForProvider(job.executionMode, job.aiProvider) === "api") throw error;
         segment.error = errorMessage(error);
         this.logActivity(
           job,
@@ -2824,7 +2833,8 @@ export class TranslationJobRunner {
           if (this.shouldStop(job, signal)) return "stopped";
           this.emit(job.id, "segment-status", { segment: publicSegment(segment) });
           const isChatGptWebReasoning =
-            (job.aiProvider === "chatgpt" || job.aiProvider === "qwen") && job.executionMode !== "api";
+            (job.aiProvider === "chatgpt" || job.aiProvider === "qwen")
+            && resolveExecutionModeForProvider(job.executionMode, job.aiProvider) !== "api";
           this.logActivity(
             job,
             `Đang gửi yêu cầu sửa chữ Hán còn sót (lượt ${localAttempts}/${maximumLocalAttempts}${isChatGptWebReasoning ? ", bật suy luận sâu" : ""})...`,
@@ -2912,7 +2922,7 @@ export class TranslationJobRunner {
       segment.error ||= "Đã dùng hết số lần thử khi sửa chữ Hán cục bộ.";
       return "failed";
     } finally {
-      if (job.executionMode !== "api") {
+      if (resolveExecutionModeForProvider(job.executionMode, job.aiProvider) !== "api") {
         await this.dependencies.chatGpt.setReasoning?.(false).catch(() => undefined);
       }
     }
@@ -3184,11 +3194,12 @@ export class TranslationJobRunner {
       + (segment.translatedText?.length ?? 0);
 
     const hasMoreSegments = job.segments.some((s) => s.status !== "completed");
+    const activeMode = resolveExecutionModeForProvider(job.executionMode, job.aiProvider);
     const shouldRecycleBrowser =
       BROWSER_RECYCLE_SEGMENT_INTERVAL > 0 &&
-      job.executionMode !== "api" &&
+      activeMode !== "api" &&
       (job.browserRecycleSegmentCount ?? 0) >= BROWSER_RECYCLE_SEGMENT_INTERVAL;
-    const isV3Web = job.executionMode !== "api" && Boolean((job as { pipelineV3?: unknown }).pipelineV3);
+    const isV3Web = activeMode !== "api" && Boolean((job as { pipelineV3?: unknown }).pipelineV3);
     if (
       hasMoreSegments &&
       job.aiProvider !== "gemini" &&
@@ -3225,7 +3236,7 @@ export class TranslationJobRunner {
     return true;
   }
 
-  private isManualProviderRescue(
+  public isManualProviderRescue(
     job: PersistedTranslationJob,
     segment: Pick<TranslationSegment, "id">,
   ): boolean {
@@ -3260,7 +3271,7 @@ export class TranslationJobRunner {
     );
   }
 
-  private async queueReturnAfterManualProviderRescue(
+  public async queueReturnAfterManualProviderRescue(
     job: PersistedTranslationJob,
     segment: TranslationSegment,
     succeeded: boolean,
@@ -3708,9 +3719,10 @@ export class TranslationJobRunner {
     const clusters = createCharacterClusters(charProfiles, 18);
     const totalClusters = Math.min(Math.max(clusters.length, 1), 3);
 
+    const activeMode = resolveExecutionModeForProvider(job.executionMode, job.aiProvider);
     const isChatGptWebReasoning =
-      (job.aiProvider === "chatgpt" || job.aiProvider === "qwen") && job.executionMode !== "api";
-    const providerLabel = job.executionMode === "api"
+      (job.aiProvider === "chatgpt" || job.aiProvider === "qwen") && activeMode !== "api";
+    const providerLabel = activeMode === "api"
       ? (job.aiProvider ? job.aiProvider.toUpperCase() + " API" : "Gemini API")
       : (job.aiProvider ? job.aiProvider.toUpperCase() : "AI");
 

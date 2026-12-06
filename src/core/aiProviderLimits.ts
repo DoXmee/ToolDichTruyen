@@ -86,6 +86,25 @@ export const AI_PROVIDER_LIMITS: Record<string, ProviderLimitConfig> = {
   },
 };
 
+export function isApiCapableProvider(aiProvider?: string): boolean {
+  const normalized = (aiProvider || '').toLowerCase();
+  return normalized === 'gemini' || normalized === 'deepseek';
+}
+
+/**
+ * Xác định chế độ thực thi hiệu lực cho AI hiện tại: các AI chỉ chạy trên Web
+ * (ChatGPT, Qwen, Kimi) luôn dùng `'web'` kể cả khi đang cứu 1 đoạn cho job API.
+ */
+export function resolveExecutionModeForProvider(
+  executionMode?: string,
+  aiProvider?: string,
+): 'web' | 'api' {
+  if (executionMode === 'api' && (!aiProvider || isApiCapableProvider(aiProvider))) {
+    return 'api';
+  }
+  return 'web';
+}
+
 export function getProviderLimits(
   aiProvider: string = 'chatgpt',
   executionMode: string = 'web',

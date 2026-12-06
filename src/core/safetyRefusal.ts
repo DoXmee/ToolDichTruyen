@@ -51,6 +51,8 @@ export function isSafetyRefusalResponse(response: string): boolean {
 }
 
 export function isSafetyRefusalError(error: unknown): boolean {
+  const SAFETY_ERROR_PATTERN =
+    /(?:ChatGptSafetyRefusalError|từ chối vì lý do an toàn|(?:chặn|từ chối|kích hoạt|do|theo|bởi)\s+(?:chế độ|bộ lọc)\s+an toàn|bộ lọc (?:an toàn|nội dung cấm)|Gemini API (?:chặn|từ chối)|DeepSeek API chặn|cuộc trò chuyện nhạy cảm|cuộc hội thoại nhạy cảm|safety reasons|sensitive conversations|violate our usage policies|content policy|không thể hiển thị nội dung này|PROHIBITED_CONTENT|SEXUALLY_EXPLICIT|DANGEROUS_CONTENT|HARM_CATEGORY_|content_filter)/iu;
   const visited = new Set<unknown>();
   const queue: unknown[] = [error];
   while (queue.length > 0) {
@@ -66,20 +68,11 @@ export function isSafetyRefusalError(error: unknown): boolean {
     }
     if (item instanceof Error) {
       if (item.name === "ChatGptSafetyRefusalError") return true;
-      if (
-        /(?:từ chối vì lý do an toàn|cuộc trò chuyện nhạy cảm|cuộc hội thoại nhạy cảm|safety reasons|sensitive conversations|violate our usage policies|content policy|không thể hiển thị nội dung này)/iu.test(
-          item.message,
-        )
-      ) {
+      if (SAFETY_ERROR_PATTERN.test(item.message)) {
         return true;
       }
       if ("cause" in item && item.cause) queue.push(item.cause);
-    } else if (
-      typeof item === "string" &&
-      /(?:ChatGptSafetyRefusalError|từ chối vì lý do an toàn|cuộc trò chuyện nhạy cảm|cuộc hội thoại nhạy cảm|safety reasons|sensitive conversations|violate our usage policies|content policy|không thể hiển thị nội dung này)/iu.test(
-        item,
-      )
-    ) {
+    } else if (typeof item === "string" && SAFETY_ERROR_PATTERN.test(item)) {
       return true;
     }
   }

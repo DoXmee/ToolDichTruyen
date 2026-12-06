@@ -37,7 +37,7 @@ import {
   compileClusterScoutPrompt,
   compileStoryBiblePrompt,
 } from '../../core/promptCompilerV2.js';
-import { getProviderLimits } from '../../core/aiProviderLimits.js';
+import { getProviderLimits, resolveExecutionModeForProvider } from '../../core/aiProviderLimits.js';
 import { removeGarbageSnippets, stripCrawlerNoise, type GarbageSnippet } from '../../core/crawlerSanitizer.js';
 import {
   unlockNamesInTranslation,
@@ -899,7 +899,7 @@ function isRecoverableWebSessionError(error: unknown): boolean {
 }
 
 function isFatalOrInfraWebError(job: Host, error: unknown): boolean {
-  if (job.executionMode === 'api') return false;
+  if (effectiveExecutionMode(job) === 'api') return false;
   if (isSafetyRefusalError(error)) return false;
   return (
     isConversationVerificationError(error) ||
@@ -927,8 +927,29 @@ async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 
 type WebChatRole = 'scout' | 'translation';
 
+function effectiveExecutionMode(job: Host): 'web' | 'api' {
+  return resolveExecutionModeForProvider(job?.executionMode, job?.aiProvider || job?.provider);
+}
+
+function v3ProviderLabel(job: Host): string {
+  const mode = effectiveExecutionMode(job);
+  const provider = String(job?.aiProvider || job?.provider || 'chatgpt');
+  if (mode === 'api') {
+    return provider === 'deepseek' ? 'DeepSeek API' : 'Gemini API';
+  }
+  return provider === 'qwen'
+    ? 'Qwen AI'
+    : provider === 'kimi'
+      ? 'Kimi AI'
+      : provider === 'deepseek'
+        ? 'DeepSeek Web'
+        : provider === 'gemini'
+          ? 'Gemini Web'
+          : 'ChatGPT';
+}
+
 function isChatGptWebJob(job: Host): boolean {
-  return job.executionMode !== 'api' && (job.aiProvider || job.provider || 'chatgpt') === 'chatgpt';
+  return effectiveExecutionMode(job) !== 'api' && (job.aiProvider || job.provider || 'chatgpt') === 'chatgpt';
 }
 
 function resetChatGptWebChatState(job: Host): void {
@@ -1020,7 +1041,7 @@ async function repairMissingLeadingChapterHeader(
   const prompt = safetyRefused ? `${SAFETY_TRANSLATION_CONTEXT_PROMPT}\n\n---\n${rawPrompt}` : rawPrompt;
   const response = await send(host, job, prompt, signal, false, false, { forceFreshChat: true });
   if (isSafetyRefusalResponse(response)) {
-    throw new ChatGptSafetyRefusalError(`ChatGPT từ chối kiểm định tiêu đề chương: "${response.slice(0, 160)}"`);
+    throw new ChatGptSafetyRefusalError(`${v3ProviderLabel(job)} từ chối kiểm định tiêu đề chương: "${response.slice(0, 160)}"`);
   }
 
   const parsed = parseMissingChapterHeaderRepairResponse(response, candidate.chapterNumber);
@@ -1047,7 +1068,7 @@ async function recoverWebInfrastructureFailure(
   error: unknown,
   signal: AbortSignal,
 ): Promise<'recovered' | 'rotated' | 'unrecoverable'> {
-  if (signal.aborted || job.executionMode === 'api') return 'unrecoverable';
+  if (signal.aborted || effectiveExecutionMode(job) === 'api') return 'unrecoverable';
   const provider = String(job.aiProvider || job.provider || 'chatgpt');
   const providerLabel =
     provider === 'qwen'
@@ -1293,10 +1314,11 @@ async function send(
   if (signal.aborted) throw signal.reason;
   const adapter = host.getAiAdapter ? host.getAiAdapter(job) : host.dependencies.chatGpt;
   await adapter.ensureReady();
-  const isQwenWeb = job.executionMode !== 'api' && (job.aiProvider || job.provider) === 'qwen';
+  const activeMode = effectiveExecutionMode(job);
+  const isQwenWeb = activeMode !== 'api' && (job.aiProvider || job.provider) === 'qwen';
   const isChatGptWeb = isChatGptWebJob(job);
   const webRole: WebChatRole = options.webChatRole ?? (analysis ? 'scout' : 'translation');
-  if (job.executionMode !== 'api') {
+  if (activeMode !== 'api') {
     if (isQwenWeb) {
       const state = (job.pipelineV3 ?? {}) as Host;
       const turns = Number(state.qwenChatTurns ?? 0);
@@ -1506,7 +1528,7 @@ async function executeSingleClusterScoutPass(
   const state = job.pipelineV3 as State;
   const segmentsToScout: Host[] = [];
   let totalChars = 0;
-  const mode = job.executionMode || 'web';
+  const mode = effectiveExecutionMode(job);
   const provider = job.aiProvider || job.provider || 'chatgpt';
 
   // Nguồn giới hạn chuẩn duy nhất từ aiProviderLimits:
@@ -1862,7 +1884,7 @@ async function flushPendingHanRepairs(
 
   try {
     const useReasoningRepair =
-      (job.aiProvider === 'chatgpt' || job.aiProvider === 'qwen') && job.executionMode !== 'api';
+      (job.aiProvider === 'chatgpt' || job.aiProvider === 'qwen') && effectiveExecutionMode(job) !== 'api';
     const repairResponse = await send(host, job, repairPrompt, signal, false, useReasoningRepair, {
       forceFreshChat: true,
     });
@@ -1944,10 +1966,16 @@ async function processBatch(
     if (prepared?.cleanSource && segment.sourceText && prepared.cleanSource !== segment.sourceText) {
       prepared.cleanSource = segment.sourceText;
     }
-    const isDeepSeekApi = job.executionMode === 'api' && (job.aiProvider === 'deepseek' || job.provider === 'deepseek');
+    const activeMode = effectiveExecutionMode(job);
+    const isDeepSeekApi = activeMode === 'api' && (job.aiProvider === 'deepseek' || job.provider === 'deepseek');
+    const isManualRescue =
+      typeof host.isManualProviderRescue === 'function'
+        ? host.isManualProviderRescue(job, segment)
+        : job.manualProviderRescue?.segmentId === segment.id
+          && job.manualProviderRescue?.provider === job.aiProvider;
 
     // === LƯỢT 1: TRINH SÁT, KIỂM TRA ĐỨT TRANG & ĐỊNH VỊ RÁC ===
-    if (!prepared?.scoutDone) {
+    if (!prepared?.scoutDone && !isManualRescue) {
       await executeClusterScout(host, job, segment.index, signal, services);
       prepared = segment.preparedV3 as
         | { cleanSource: string; scoutDone?: boolean; sceneSummary?: string; sceneState?: 'normal' | 'tense' | 'hostile' }
@@ -2007,8 +2035,9 @@ async function processBatch(
           chinese: l.source,
           vietnamese: l.vi,
         }));
-        const singleLimits = getProviderLimits(job.aiProvider || job.provider || 'chatgpt', job.executionMode === 'api' ? 'api' : 'web');
-        let singleMaxKnownChars = job.executionMode === 'api'
+        const singleMode = effectiveExecutionMode(job);
+        const singleLimits = getProviderLimits(job.aiProvider || job.provider || 'chatgpt', singleMode);
+        let singleMaxKnownChars = singleMode === 'api'
           ? 60_000
           : Math.max(1000, Math.floor((singleLimits.safeTotalMessageChars - segment.sourceText.length - 3400) * 0.7));
 
@@ -2263,7 +2292,7 @@ async function processBatch(
     }
 
     // === LƯỢT 2: DỊCH THUẬT VĂN HỌC CHUYÊN SÂU ===
-    const normalMaximum = (job.settings.maxRetries ?? 3) + 1;
+    const normalMaximum = isManualRescue ? 1 : (job.settings.maxRetries ?? 3) + 1;
     let maximum = normalMaximum;
     let previousError = '';
     let lastFailureWasSafetyRefusal = false;
@@ -2271,8 +2300,8 @@ async function processBatch(
     let safetyRefusalCount = 0;
     let infraRecoveryBudgetUsed = 0;
     let accountRotationBudgetUsed = 0;
-    const maxTranslationRotations = await maxV3AccountRotations(host, job);
-    const isChatGptWeb = job.executionMode !== 'api' && (job.aiProvider || job.provider || 'chatgpt') === 'chatgpt';
+    const maxTranslationRotations = isManualRescue ? 0 : await maxV3AccountRotations(host, job);
+    const isChatGptWeb = activeMode !== 'api' && (job.aiProvider || job.provider || 'chatgpt') === 'chatgpt';
     const CHATGPT_WEB_TARGET_MAX_CHARS = 11_500;
     const OWNERSHIP_METADATA_RESERVE_CHARS = 140;
     let dynamicWebMaxChars: number | undefined = isChatGptWeb ? CHATGPT_WEB_TARGET_MAX_CHARS : undefined;
@@ -2414,7 +2443,11 @@ async function processBatch(
       const useSafetyContext = safetyRefusalCount >= 1;
       const omitEntityRoles = safetyRefusalCount >= 1;
       const minimalSafetyContext = safetyRefusalCount >= 2;
-      const halvesForSafety = safetyRefusalCount >= 3 ? splitSourceIntoBalancedHalves(cleanSource) : null;
+      const halvesSafetyThreshold = activeMode === 'api' ? 2 : 3;
+      const halvesForSafety =
+        !isManualRescue && safetyRefusalCount >= halvesSafetyThreshold
+          ? splitSourceIntoBalancedHalves(cleanSource)
+          : null;
 
       // Continuity context from immediately preceding segment + user custom prompt separation
       const prevSegment = segment.index > 0 ? job.segments[segment.index - 1] : undefined;
@@ -2467,7 +2500,7 @@ async function processBatch(
             sceneState: activeSceneState,
             previousSummary: summaryForTurn,
             previousSegmentTailVi: tailViForTurn,
-            executionMode: job.executionMode === 'api' ? 'api' : 'web',
+            executionMode: activeMode,
             aiProvider: job.aiProvider || job.provider || 'chatgpt',
             customPrompt: userCustomPrompt,
             maxCharacters: dynamicWebMaxChars,
@@ -2583,7 +2616,7 @@ async function processBatch(
               webChatRole: 'translation',
             });
             if (isSafetyRefusalResponse(partResponse)) {
-              throw new ChatGptSafetyRefusalError(`ChatGPT từ chối vì lý do an toàn: "${partResponse.slice(0, 200)}"`);
+              throw new ChatGptSafetyRefusalError(`${v3ProviderLabel(job)} từ chối vì lý do an toàn: "${partResponse.slice(0, 200)}"`);
             }
             translatedHalves.push(sanitizeTranslationResponse(partSource, partResponse).trim());
           }
@@ -2624,7 +2657,7 @@ async function processBatch(
               projectedNext: partTurn.projectedNext,
             });
             if (isSafetyRefusalResponse(partResponse)) {
-              throw new ChatGptSafetyRefusalError(`ChatGPT từ chối vì lý do an toàn: "${partResponse.slice(0, 200)}"`);
+              throw new ChatGptSafetyRefusalError(`${v3ProviderLabel(job)} từ chối vì lý do an toàn: "${partResponse.slice(0, 200)}"`);
             }
             let cleanPart = sanitizeTranslationResponse(part.text, partResponse).trim();
             const partSourceHeaders = chapterHeaderNumbers(part.text);
@@ -2666,7 +2699,7 @@ async function processBatch(
             projectedNext: initialTurn.projectedNext,
           });
           if (isSafetyRefusalResponse(response)) {
-            throw new ChatGptSafetyRefusalError(`ChatGPT từ chối vì lý do an toàn: "${response.slice(0, 200)}"`);
+            throw new ChatGptSafetyRefusalError(`${v3ProviderLabel(job)} từ chối vì lý do an toàn: "${response.slice(0, 200)}"`);
           }
           // Lấy bản dịch sạch trong thẻ <BAN_DICH> và gỡ ngoặc ⟦ ⟧ tên riêng
           translated = sanitizeTranslationResponse(cleanSource, response);
@@ -2833,7 +2866,7 @@ async function processBatch(
 
                 try {
                   const useReasoningRepair =
-                    (job.aiProvider === 'chatgpt' || job.aiProvider === 'qwen') && job.executionMode !== 'api';
+                    (job.aiProvider === 'chatgpt' || job.aiProvider === 'qwen') && activeMode !== 'api';
                   const repairResponse = await send(host, job, repairPrompt, signal, false, useReasoningRepair, {
                     forceFreshChat: true,
                   });
@@ -2921,6 +2954,7 @@ async function processBatch(
         if (signal.aborted) return false;
         const errMsg = fullErrorMessage(error);
         if (isSafetyRefusalError(error)) {
+          if (isManualRescue) throw error;
           safetyRefusalCount++;
           lastFailureWasSafetyRefusal = true;
           lastFailureWasInfraError = false;
@@ -2928,16 +2962,17 @@ async function processBatch(
           previousError = errMsg;
           segment.error = errMsg;
           segment.status = 'retrying';
+          const splitNote = safetyRefusalCount >= halvesSafetyThreshold ? ' & tách đôi đoạn' : '';
           host.logActivity(
             job,
-            `V3 · ChatGPT trả thông báo an toàn (lần ${safetyRefusalCount}): kích hoạt lớp bảo vệ ngữ cảnh & thử lại trong chat mới (${segment.attempts}/${maximum}).`,
+            `V3 · ${v3ProviderLabel(job)} kích hoạt Chế độ an toàn (lần ${safetyRefusalCount}): ${errMsg} — bật bảo vệ ngữ cảnh${splitNote} để thử lại (${segment.attempts}/${maximum}).`,
             'warning',
             segment,
           );
           await host.checkpoint(job);
           continue;
         }
-        if (isMessageTooLongError(error) && tooLongRecoveryCount < 2) {
+        if (isMessageTooLongError(error) && tooLongRecoveryCount < 2 && !isManualRescue) {
           tooLongRecoveryCount += 1;
           const currentCap = dynamicWebMaxChars ?? compiled.maxCharacters;
           const nextCap = Math.max(4_800, Math.floor(currentCap * 0.78));
@@ -2962,7 +2997,7 @@ async function processBatch(
           await host.checkpoint(job);
           continue;
         }
-        if (isFatalOrInfraWebError(job, error)) {
+        if (isFatalOrInfraWebError(job, error) && !isManualRescue) {
           segment.error = errMsg;
           const recoveryOutcome = await recoverWebInfrastructureFailure(host, job, segment, error, signal);
           if (recoveryOutcome === 'rotated' && accountRotationBudgetUsed < maxTranslationRotations) {
@@ -3006,6 +3041,20 @@ async function processBatch(
     if (signal.aborted) return false;
     segment.error = fullErrorMessage(error);
     state.stage = 'failed';
+    if (
+      typeof host.isManualProviderRescue === 'function'
+      && host.isManualProviderRescue(job, segment)
+      && typeof host.queueReturnAfterManualProviderRescue === 'function'
+    ) {
+      host.logActivity(
+        job,
+        `${v3ProviderLabel(job)} không vượt qua lượt cứu duy nhất: ${segment.error}`,
+        'warning',
+        segment,
+      );
+      await host.queueReturnAfterManualProviderRescue(job, segment, false);
+      return false;
+    }
     const isDeepSeek = (job.aiProvider || job.provider) === 'deepseek';
     if (isDeepSeek && isConversationVerificationError(error)) {
       return host.failSegment(job, segment, signal);

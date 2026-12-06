@@ -1590,4 +1590,139 @@ describe('installed-runner-compatible two-turn workflow (Turn 1: Scout & Turn 2:
     // Phải đổi chat mới ít nhất 1 lần cho Scout->Translation và >= 1 lần do dự báo vượt ngưỡng token + context-full
     expect(newChatCalls).toBeGreaterThanOrEqual(3);
   });
+
+  it('escalates Gemini API safety blocks to split-halves on attempt 3 and supports ChatGPT Web single-segment rescue', async () => {
+    const values = new Map<string, any>();
+    const geminiPrompts: string[] = [];
+    const chatGptPrompts: string[] = [];
+    let geminiTranslationAttempt = 0;
+
+    const geminiAdapter = {
+      async ensureReady() {},
+      async startNewConversation() {},
+      async cancelGeneration() {},
+      async sendAndWait(prompt: string) {
+        geminiPrompts.push(prompt);
+        if (prompt.includes('[TDT_SCOUT]') || prompt.startsWith('[TDT_V3_ANALYSIS]')) {
+          return JSON.stringify({
+            integrity: { status: 'ok', reason: '' },
+            garbage: [],
+            newCharacters: [{ source: '林晚', vi: 'Lâm Vãn', gender: 'female' }],
+            relations: [],
+          });
+        }
+        geminiTranslationAttempt += 1;
+        // Chặng 1 (Chương 1): attempt 1 & attempt 2 bị Gemini safety block -> attempt 3 phải tách đôi (halvesForSafety)
+        if (prompt.includes('V3-CH1')) {
+          if (prompt.includes('-S1') || prompt.includes('-S2')) {
+            return prompt.includes('-S1')
+              ? '<BAN_DICH id="V3-CH1-S1">\nChương 1\n⟦Lâm Vãn⟧ sáng sớm bước vào phân xưởng nhà máy để kiểm tra tiến độ dây chuyền sản xuất và bảng kê vật tư. Sau đó cô cùng quản đốc phân xưởng đối chiếu báo cáo chi tiết rồi quay lại văn phòng tiếp tục sắp xếp toàn bộ hồ sơ lưu trữ.\n</BAN_DICH>'
+              : '<BAN_DICH id="V3-CH1-S2">\nBuổi chiều khi nắng ngả về tây, công nhân các tổ lần lượt tan ca ra về khiến khoảng sân trước xưởng dần trở nên yên tĩnh. ⟦Lâm Vãn⟧ kiểm lại khóa cửa kho, ghi chép bàn giao ca trực cuối ngày rồi mới thu dọn túi xách rời khỏi khu xưởng.\n</BAN_DICH>';
+          }
+          const safetyErr = new Error(
+            'Gemini API chặn từ văn bản gốc do Chế độ an toàn đầu vào (blockReason=SAFETY) — truyện nghi dính: Bạo lực / Hành vi nguy hiểm [HIGH].',
+          ) as Error & { isSafetyRefusal: boolean };
+          safetyErr.name = 'ChatGptSafetyRefusalError';
+          safetyErr.isSafetyRefusal = true;
+          throw safetyErr;
+        }
+        // Chặng 2 (Chương 2): Gemini bị PROHIBITED_CONTENT ở tất cả lần thử để test cứu ngoài nhóm bằng ChatGPT
+        const blockErr = new Error(
+          'Gemini API chặn cứng ngay ở đầu vào (PROHIBITED_CONTENT).',
+        ) as Error & { isSafetyRefusal: boolean };
+        blockErr.name = 'ChatGptSafetyRefusalError';
+        blockErr.isSafetyRefusal = true;
+        throw blockErr;
+      },
+    };
+
+    const chatGptAdapter = {
+      async selectProvider() {},
+      async ensureReady() {},
+      async startNewConversation() {},
+      async cancelGeneration() {},
+      async sendAndWait(prompt: string) {
+        chatGptPrompts.push(prompt);
+        if (prompt.includes('[TDT_SCOUT]') || prompt.startsWith('[TDT_V3_ANALYSIS]')) {
+          return JSON.stringify({
+            integrity: { status: 'ok', reason: '' },
+            garbage: [],
+            newCharacters: [],
+            relations: [],
+          });
+        }
+        return '<BAN_DICH id="V3-CH2">\nChương 2\n⟦Lâm Vãn⟧ khép sổ và khóa cửa lại.\n</BAN_DICH>';
+      },
+    };
+
+    const runner = new TranslationJobRunner({
+      chatGpt: chatGptAdapter as any,
+      geminiApi: geminiAdapter as any,
+      persistence: {
+        async saveJob(j: any) { values.set(j.id, structuredClone(j)); },
+        async loadJob(id: string) { return values.get(id) || null; },
+      },
+    });
+
+    installTranslationPipelineV3(runner);
+    const ch1Source = [
+      'Chương 1',
+      '第一段正文內容寫林晚清晨走進工廠車間仔細檢查各條生產線進度與每日物料領用清單記錄。',
+      '第二段正文內容寫她與車間主任核對報表細節與設備保養紀錄後回到辦公室繼續整理檔案資料。',
+      '第三段正文內容寫下午太陽西斜時工人陸續下班離開廠區，寬敞的院子裡逐漸安靜下來了。',
+      '第四段正文內容寫林晚檢查完倉庫門鎖並寫好交接班日誌，這才收拾公文包準備回家休息。',
+    ].join('\n');
+    const ch2Source = 'Chương 2\n翌日早晨天邊微亮，林晚推開家門來到院子裡整理帳本並核對單據。';
+
+    const { jobId } = await runner.start({
+      source: `${ch1Source}\n\n${ch2Source}`,
+      promptMode: 'period',
+      resolvedPrompt: 'Dịch thuần Việt.',
+      executionMode: 'api',
+      aiProvider: 'gemini',
+      allowedAiProviders: ['gemini'],
+      batchChaptersCount: 1,
+      settings: { maxRetries: 1 },
+    });
+
+    // Chờ Chương 1 tự phục hồi bằng split-halves xong và Chương 2 dừng failed vì PROHIBITED_CONTENT
+    const deadline1 = Date.now() + 10_000;
+    while (Date.now() < deadline1) {
+      const j = values.get(jobId);
+      if (j?.status === 'failed' || j?.status === 'completed') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const pausedOnSeg2 = values.get(jobId);
+    expect(pausedOnSeg2.segments[0]?.status, pausedOnSeg2.segments[0]?.error).toBe('completed');
+    expect(pausedOnSeg2.segments[0]?.translatedText).toContain('Lâm Vãn sáng sớm bước vào phân xưởng nhà máy');
+    expect(pausedOnSeg2.segments[1]?.status).toBe('failed');
+    expect(pausedOnSeg2.segments[1]?.error).toContain('PROHIBITED_CONTENT');
+    expect(pausedOnSeg2.activityLog.some((e: any) => e.message.includes('Gemini API kích hoạt Chế độ an toàn'))).toBe(true);
+    expect(chatGptPrompts).toHaveLength(0);
+
+    // Giờ bấm cứu duy nhất Chương 2 bằng ChatGPT Web ngoài nhóm
+    await runner.retrySegment({
+      jobId,
+      segmentId: pausedOnSeg2.segments[1].id,
+      aiProvider: 'chatgpt',
+    });
+
+    const deadline2 = Date.now() + 10_000;
+    while (Date.now() < deadline2) {
+      const j = values.get(jobId);
+      if (j?.status === 'completed' || j?.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const finished = values.get(jobId);
+    await runner.shutdown();
+
+    expect(finished.status, finished.error).toBe('completed');
+    expect(chatGptPrompts.some((p) => p.includes('<NGUYEN_BAN id="V3-CH2">') && p.includes('推開家門來到院子裡整理帳本'))).toBe(true);
+    expect(finished.aiProvider).toBe('gemini');
+    expect(finished.executionMode).toBe('api');
+    expect(finished.translatedText).toContain('Lâm Vãn khép sổ và khóa cửa lại.');
+    expect(geminiTranslationAttempt).toBeGreaterThanOrEqual(4);
+  }, 15_000);
 });

@@ -1,6 +1,177 @@
 import { EventEmitter } from "node:events";
 import type { SendMessageOptions } from "../chatgpt/ChatGptWebAdapter.js";
 import type { GeminiKeyTestResult, GeminiKeyQuotaInfo } from "../../shared/types.js";
+import { ChatGptSafetyRefusalError } from "../../core/safetyRefusal.js";
+
+/** Relaxed content safety thresholds suitable for translating fiction novels cleanly. */
+export const GEMINI_SAFETY_SETTINGS = [
+  { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+  { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+  { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+  { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+] as const;
+
+const GEMINI_HARM_CATEGORY_LABELS: Record<string, string> = {
+  HARM_CATEGORY_HARASSMENT: "Quấy rối / Xúc phạm",
+  HARM_CATEGORY_HATE_SPEECH: "Ngôn từ thù ghét",
+  HARM_CATEGORY_SEXUALLY_EXPLICIT: "Nội dung 18+ / Tình dục",
+  HARM_CATEGORY_DANGEROUS_CONTENT: "Bạo lực / Hành vi nguy hiểm",
+  HARM_CATEGORY_CIVIC_INTEGRITY: "Nhạy cảm chính trị / bầu cử",
+};
+
+const GEMINI_SAFETY_FINISH_REASONS = new Set([
+  "SAFETY",
+  "PROHIBITED_CONTENT",
+  "BLOCKLIST",
+  "SPII",
+  "IMAGE_SAFETY",
+  "IMAGE_PROHIBITED_CONTENT",
+]);
+
+interface GeminiSafetyRating {
+  category?: string;
+  probability?: string;
+  blocked?: boolean;
+}
+
+interface GeminiGenerateContentPayload {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string; thought?: boolean }>;
+    };
+    finishReason?: string;
+    finishMessage?: string;
+    safetyRatings?: GeminiSafetyRating[];
+  }>;
+  promptFeedback?: {
+    blockReason?: string;
+    safetyRatings?: GeminiSafetyRating[];
+  };
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    thoughtsTokenCount?: number;
+    totalTokenCount?: number;
+  };
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+    details?: Array<any>;
+  };
+}
+
+function formatGeminiSafetyRatings(ratings?: GeminiSafetyRating[]): string {
+  if (!Array.isArray(ratings) || ratings.length === 0) return "";
+  const flagged = ratings.filter(
+    (rating) =>
+      rating?.blocked === true
+      || rating?.probability === "HIGH"
+      || rating?.probability === "MEDIUM",
+  );
+  const items = flagged.length > 0
+    ? flagged
+    : ratings.filter((rating) => rating?.probability && rating.probability !== "NEGLIGIBLE");
+  return items
+    .map((rating) => {
+      const cat = String(rating.category || "UNKNOWN");
+      const label = GEMINI_HARM_CATEGORY_LABELS[cat] || cat;
+      const prob = rating.probability ? ` [${rating.probability}]` : "";
+      const blockedTag = rating.blocked ? " (Bị chặn)" : "";
+      return `${label}${prob}${blockedTag}`;
+    })
+    .join(", ");
+}
+
+function extractGeminiResponseTextOrThrow(data: GeminiGenerateContentPayload | undefined): string {
+  if (!data || typeof data !== "object") {
+    throw new Error("Lỗi kỹ thuật Gemini API (không phải bị chặn nội dung): Phản hồi HTTP 200 không phải JSON hợp lệ.");
+  }
+
+  const candidate = data.candidates?.[0];
+  const parts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+  let thoughtPartsCount = 0;
+  const textSegments: string[] = [];
+
+  for (const part of parts) {
+    if (part?.thought === true) {
+      thoughtPartsCount += 1;
+      continue;
+    }
+    if (typeof part?.text === "string" && part.text.length > 0) {
+      textSegments.push(part.text);
+    }
+  }
+
+  const combinedText = textSegments.join("").trim();
+  if (combinedText.length > 0) {
+    return combinedText;
+  }
+
+  const blockReason = data.promptFeedback?.blockReason;
+  if (blockReason) {
+    const ratingsDetail = formatGeminiSafetyRatings(data.promptFeedback?.safetyRatings);
+    const reasonText = blockReason === "PROHIBITED_CONTENT"
+      ? "bộ lọc nội dung cấm cốt lõi của Google (PROHIBITED_CONTENT — lớp lọc cứng không tắt được dù đã đặt BLOCK_NONE)"
+      : blockReason === "SAFETY"
+        ? "Chế độ an toàn đầu vào (blockReason=SAFETY)"
+        : blockReason === "BLOCKLIST"
+          ? "danh sách từ khóa cấm (blockReason=BLOCKLIST)"
+          : `bộ lọc nội dung đầu vào (blockReason=${blockReason})`;
+    const suffix = ratingsDetail ? ` — truyện nghi dính: ${ratingsDetail}` : "";
+    throw new ChatGptSafetyRefusalError(`Gemini API chặn từ văn bản gốc do ${reasonText}${suffix}.`);
+  }
+
+  const finishReason = candidate?.finishReason;
+  const finishMessage = typeof candidate?.finishMessage === "string" ? candidate.finishMessage.trim() : "";
+
+  if (finishReason && GEMINI_SAFETY_FINISH_REASONS.has(finishReason)) {
+    const ratingsDetail = formatGeminiSafetyRatings(candidate?.safetyRatings);
+    const reasonDetail = finishReason === "PROHIBITED_CONTENT"
+      ? "nội dung bị cấm theo chính sách lõi của Google (PROHIBITED_CONTENT)"
+      : `Chế độ an toàn đầu ra (finishReason=${finishReason})`;
+    const categoryText = ratingsDetail ? ` — truyện nghi dính: ${ratingsDetail}` : "";
+    const msgText = finishMessage ? ` (${finishMessage})` : "";
+    throw new ChatGptSafetyRefusalError(`Gemini API từ chối xuất bản dịch do ${reasonDetail}${categoryText}${msgText}.`);
+  }
+
+  if (finishReason === "RECITATION") {
+    throw new Error(
+      `Lỗi bộ lọc bản quyền Gemini API (không phải lỗi mạng, không phải bị chặn nhạy cảm): Google dừng sinh chữ vì nghi trùng trích dẫn nguồn có sẵn (finishReason=RECITATION)${finishMessage ? ` (${finishMessage})` : ""}.`,
+    );
+  }
+
+  if (finishReason === "MAX_TOKENS") {
+    const thoughtsTok = data.usageMetadata?.thoughtsTokenCount;
+    const outTok = data.usageMetadata?.candidatesTokenCount;
+    const tokenStats = [
+      thoughtsTok !== undefined ? `thoughtsTokens=${thoughtsTok}` : "",
+      outTok !== undefined ? `outputTokens=${outTok}` : "",
+    ].filter(Boolean).join(", ");
+    throw new Error(
+      `Lỗi kỹ thuật Gemini API (không phải bị chặn nội dung): Chạm giới hạn token trước khi xuất bản dịch (finishReason=MAX_TOKENS${tokenStats ? `, ${tokenStats}` : ""}).`,
+    );
+  }
+
+  if (finishReason === "LANGUAGE") {
+    throw new Error(
+      "Lỗi kỹ thuật Gemini API (không phải bị chặn nội dung): Ngôn ngữ phản hồi không được hỗ trợ (finishReason=LANGUAGE).",
+    );
+  }
+
+  const candidatesCount = Array.isArray(data.candidates) ? data.candidates.length : 0;
+  const thoughtTok = data.usageMetadata?.thoughtsTokenCount;
+  const diagParts = [
+    `finishReason=${finishReason || "không rõ"}`,
+    `candidates=${candidatesCount}`,
+    thoughtPartsCount > 0 ? `thoughtParts=${thoughtPartsCount}` : "",
+    thoughtTok !== undefined ? `thoughtsTokens=${thoughtTok}` : "",
+  ].filter(Boolean).join(", ");
+
+  throw new Error(
+    `Lỗi kỹ thuật Gemini API (không phải bị chặn nội dung): API trả về phản hồi rỗng (${diagParts}).`,
+  );
+}
 
 export interface GeminiApiAdapterOptions {
   apiKeys?: string[];
@@ -414,6 +585,7 @@ export class GeminiApiAdapter {
           parts: [{ text: prompt }],
         },
       ],
+      safetySettings: GEMINI_SAFETY_SETTINGS,
       generationConfig: {
         temperature: isAnalysisOrScout ? 0.1 : isLocalizedRepair ? 0.2 : 0.3,
         topP: 0.95,
@@ -430,19 +602,7 @@ export class GeminiApiAdapter {
       signal,
     });
 
-    let data: {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{ text?: string }>;
-        };
-      }>;
-      error?: {
-        code?: number;
-        message?: string;
-        status?: string;
-        details?: Array<any>;
-      };
-    } | undefined;
+    let data: GeminiGenerateContentPayload | undefined;
 
     const responseText = await response.text();
     try {
@@ -460,12 +620,7 @@ export class GeminiApiAdapter {
       throw err;
     }
 
-    const textPart = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!textPart || typeof textPart !== "string" || textPart.trim().length === 0) {
-      throw new Error("Gemini API không trả về nội dung dịch.");
-    }
-
-    return textPart.trim();
+    return extractGeminiResponseTextOrThrow(data);
   }
 
   /**

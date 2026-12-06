@@ -121,4 +121,18 @@ describe('safetyRefusal helpers & prompt de-escalation', () => {
     expect(sanitized.fullPrompt).toContain('⟦Hàn Tĩnh Sâm⟧');
     expect(sanitized.fullPrompt).toContain('⟦Cố Uyển Tình⟧');
   });
+
+  it('detects API safety filter errors without misclassifying technical empty/token errors', () => {
+    expect(
+      isSafetyRefusalError(
+        new Error('Gemini API chặn từ văn bản gốc do Chế độ an toàn đầu vào (blockReason=SAFETY).'),
+      ),
+    ).toBe(true);
+    expect(isSafetyRefusalError('DeepSeek API chặn theo finish_reason=content_filter.')).toBe(true);
+    expect(
+      isSafetyRefusalError(
+        new Error('Lỗi kỹ thuật Gemini API (không phải bị chặn nội dung): Chạm giới hạn token (finishReason=MAX_TOKENS).'),
+      ),
+    ).toBe(false);
+  });
 });

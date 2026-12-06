@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import type { SendMessageOptions } from "../chatgpt/ChatGptWebAdapter.js";
+import { ChatGptSafetyRefusalError } from "../../core/safetyRefusal.js";
 
 export interface DeepSeekApiAdapterOptions {
   apiKeys?: string[];
@@ -408,13 +409,19 @@ export class DeepSeekApiAdapter {
       throw err;
     }
 
+    let finishReason = data?.choices?.[0]?.finish_reason;
     let content = data?.choices?.[0]?.message?.content;
     if (!content || typeof content !== "string" || content.trim().length === 0) {
-      throw new Error("DeepSeek API không trả về nội dung dịch.");
+      if (finishReason === "content_filter") {
+        throw new ChatGptSafetyRefusalError(
+          "DeepSeek API chặn nội dung theo Chế độ an toàn (finish_reason=content_filter).",
+        );
+      }
+      throw new Error(
+        `Lỗi kỹ thuật DeepSeek API (không phải bị chặn nội dung): API không trả về nội dung dịch (finish_reason=${finishReason || "không rõ"}, choices=${Array.isArray(data?.choices) ? data.choices.length : 0}).`,
+      );
     }
     content = content.trim();
-
-    let finishReason = data?.choices?.[0]?.finish_reason;
 
     // Auto-continuation if output hit max_tokens (8192) and was cut off mid-sentence
     let continuationAttempts = 0;

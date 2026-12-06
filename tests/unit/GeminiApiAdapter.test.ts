@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { GeminiApiAdapter } from "../../src/main/gemini/GeminiApiAdapter";
+import { GeminiApiAdapter, GEMINI_SAFETY_SETTINGS } from "../../src/main/gemini/GeminiApiAdapter";
+import { isSafetyRefusalError } from "../../src/core/safetyRefusal";
 
 describe("GeminiApiAdapter 503 resilience and model fallback", () => {
   const originalFetch = global.fetch;
@@ -134,5 +135,131 @@ describe("GeminiApiAdapter 503 resilience and model fallback", () => {
     expect(calls.length).toBe(2);
     expect(calls[0]?.model).toBe("gemini-3.5-flash-lite");
     expect(calls[1]?.model).toBe("gemini-3.1-flash-lite");
+  });
+
+  it("sends relaxed safetySettings and joins non-thought text parts across multi-part thinking replies", async () => {
+    const adapter = new GeminiApiAdapter({
+      apiKeys: ["AIzaSyKey1ValidKey123"],
+      model: "gemini-3.5-flash-lite",
+    });
+
+    let sentBody: any;
+    global.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sentBody = JSON.parse(String(init?.body || "{}"));
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: "Đang cân nhắc ngữ cảnh...", thought: true },
+                  { text: "Chương 1\n\n" },
+                  { text: "Cô mở cửa bước vào nhà." },
+                ],
+              },
+              finishReason: "STOP",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as any;
+
+    const promise = adapter.sendAndWait("Dịch đoạn 3");
+    await vi.runAllTimersAsync();
+    const result = await promise;
+
+    expect(sentBody.safetySettings).toEqual(GEMINI_SAFETY_SETTINGS);
+    expect(result).toBe("Chương 1\n\nCô mở cửa bước vào nhà.");
+  });
+
+  it("reports exact Vietnamese category details as safety refusal when Google blocks input or output", async () => {
+    const adapter = new GeminiApiAdapter({
+      apiKeys: ["AIzaSyKey1ValidKey123"],
+      model: "gemini-3.5-flash-lite",
+    });
+
+    global.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          promptFeedback: {
+            blockReason: "SAFETY",
+            safetyRatings: [
+              { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", probability: "NEGLIGIBLE" },
+              { category: "HARM_CATEGORY_DANGEROUS_CONTENT", probability: "HIGH", blocked: true },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    ) as any;
+
+    await expect(adapter.sendAndWait("Dịch đoạn nhạy cảm")).rejects.toSatisfy((err: any) => {
+      expect(isSafetyRefusalError(err)).toBe(true);
+      expect(err.message).toContain("blockReason=SAFETY");
+      expect(err.message).toContain("Bạo lực / Hành vi nguy hiểm [HIGH]");
+      return true;
+    });
+
+    global.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              finishReason: "PROHIBITED_CONTENT",
+              safetyRatings: [{ category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", probability: "HIGH", blocked: true }],
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    ) as any;
+
+    await expect(adapter.sendAndWait("Dịch đoạn cấm")).rejects.toSatisfy((err: any) => {
+      expect(isSafetyRefusalError(err)).toBe(true);
+      expect(err.message).toContain("PROHIBITED_CONTENT");
+      expect(err.message).toContain("Nội dung 18+ / Tình dục [HIGH]");
+      return true;
+    });
+  });
+
+  it("distinguishes copyright recitation and technical empty/MAX_TOKENS errors from safety blocks", async () => {
+    const adapter = new GeminiApiAdapter({
+      apiKeys: ["AIzaSyKey1ValidKey123"],
+      model: "gemini-3.5-flash-lite",
+    });
+
+    global.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [{ finishReason: "MAX_TOKENS" }],
+          usageMetadata: { thoughtsTokenCount: 4096, candidatesTokenCount: 0 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    ) as any;
+
+    await expect(adapter.sendAndWait("Dịch đoạn max tokens")).rejects.toSatisfy((err: any) => {
+      expect(isSafetyRefusalError(err)).toBe(false);
+      expect(err.message).toContain("không phải bị chặn nội dung");
+      expect(err.message).toContain("finishReason=MAX_TOKENS");
+      expect(err.message).toContain("thoughtsTokens=4096");
+      return true;
+    });
+
+    global.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          candidates: [{ finishReason: "RECITATION" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    ) as any;
+
+    await expect(adapter.sendAndWait("Dịch đoạn recitation")).rejects.toSatisfy((err: any) => {
+      expect(isSafetyRefusalError(err)).toBe(false);
+      expect(err.message).toContain("finishReason=RECITATION");
+      return true;
+    });
   });
 });

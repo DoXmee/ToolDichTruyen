@@ -3414,4 +3414,77 @@ describe('TranslationJobRunner', () => {
     expect(snapshot.executionMode).toBe('api')
     expect(snapshot.aiProvider).toBe('deepseek')
   }, 15_000)
+
+  it('cứu đoạn lỗi từ job API bằng AI Web ngoài nhóm gọi đúng chatGpt rồi trả về Gemini API cho đoạn sau', async () => {
+    const persistence = createPersistence()
+    let geminiCalls = 0
+    const chatGptSelect = vi.fn().mockResolvedValue(undefined)
+    const chatGptEnsureReady = vi.fn().mockResolvedValue(undefined)
+    const chatGptStartConv = vi.fn().mockResolvedValue(undefined)
+    const chatGptSend = vi.fn().mockResolvedValue('Chương 1\n\nChatGPT đã cứu xong đoạn 1.')
+
+    const geminiEnsureReady = vi.fn().mockResolvedValue(undefined)
+    const geminiStartConv = vi.fn().mockResolvedValue(undefined)
+    const geminiSend = vi.fn(async () => {
+      geminiCalls += 1
+      if (geminiCalls === 1) {
+        throw new Error('Gemini API chặn từ văn bản gốc do Chế độ an toàn đầu vào (blockReason=SAFETY).')
+      }
+      return 'Chương 2\n\nGemini API dịch tiếp đoạn 2.'
+    })
+
+    const runner = new TranslationJobRunner({
+      chatGpt: {
+        selectProvider: chatGptSelect,
+        ensureReady: chatGptEnsureReady,
+        startNewConversation: chatGptStartConv,
+        sendAndWait: chatGptSend,
+        cancelGeneration: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+      },
+      geminiApi: {
+        ensureReady: geminiEnsureReady,
+        startNewConversation: geminiStartConv,
+        sendAndWait: geminiSend,
+        cancelGeneration: vi.fn().mockResolvedValue(undefined),
+      },
+      persistence,
+      validator: vi.fn(() => severeValidationResult(true)),
+    })
+
+    const failed = waitForEvent(runner, (event) => event.type === 'segment-failed')
+    const { jobId } = await runner.start({
+      source: 'Chương 1\n第一段\n\nChương 2\n第二段',
+      promptMode: 'period',
+      resolvedPrompt: 'PROMPT DỊCH',
+      executionMode: 'api',
+      aiProvider: 'gemini',
+      allowedAiProviders: ['gemini'],
+      settings: { maxRetries: 0 },
+    })
+    await failed
+
+    const beforeRescue = await runner.get(jobId)
+    expect(beforeRescue.segments[0]?.status).toBe('failed')
+
+    const completed = waitForEvent(runner, (event) => event.type === 'job-completed')
+    await runner.retrySegment({
+      jobId,
+      segmentId: beforeRescue.segments[0]!.id,
+      aiProvider: 'chatgpt',
+    })
+    await completed
+
+    expect(chatGptSelect).toHaveBeenCalledWith('chatgpt')
+    expect(chatGptEnsureReady).toHaveBeenCalled()
+    expect(chatGptSend).toHaveBeenCalledTimes(1)
+    expect(geminiSend).toHaveBeenCalledTimes(2)
+
+    const afterDone = await runner.get(jobId)
+    expect(afterDone.status).toBe('completed')
+    expect(afterDone.executionMode).toBe('api')
+    expect(afterDone.aiProvider).toBe('gemini')
+    expect(afterDone.translatedText).toContain('ChatGPT đã cứu xong đoạn 1.')
+    expect(afterDone.translatedText).toContain('Gemini API dịch tiếp đoạn 2.')
+  }, 15_000)
 })
