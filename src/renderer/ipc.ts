@@ -8,7 +8,9 @@ import type {
   StorySourceProgress,
   TranslationJobSnapshot,
   TranslationAutoExportBinding,
+  AiExecutionMode,
   AiProvider,
+  GeminiKeyTestResult,
   StoryMemory,
 } from '../shared';
 
@@ -26,6 +28,7 @@ export interface TranslationRequest {
   promptMode: string;
   customPrompt?: string;
   aiProvider?: AiProvider;
+  executionMode?: AiExecutionMode;
   allowedAiProviders?: AiProvider[];
   autoExport?: TranslationAutoExportBinding;
   settings?: {
@@ -143,7 +146,7 @@ export interface StoryToolApi {
   testGeminiApiKey?(request: {
     apiKey: string;
     model?: string;
-  }): Promise<any>;
+  }): Promise<GeminiKeyTestResult>;
   getDeepSeekApiConfig?(): Promise<{
     apiKeys: string[];
     model: string;

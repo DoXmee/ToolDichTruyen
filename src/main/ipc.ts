@@ -349,6 +349,9 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
         omitOutputChapterTitles: binding.omitOutputChapterTitles,
       };
     }
+    const executionMode = payload.executionMode === "api" || payload.executionMode === "web"
+      ? payload.executionMode
+      : undefined;
     return dependencies.translator.start({
       ...readPipelineOptions(payload),
       source,
@@ -356,6 +359,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
       ...(customPrompt ? { customPrompt } : {}),
       resolvedPrompt,
       aiProvider,
+      ...(executionMode ? { executionMode } : {}),
       allowedAiProviders,
       ...(autoExport ? { autoExport } : {}),
       settings: {

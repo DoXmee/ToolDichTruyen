@@ -1,4 +1,4 @@
-import type { AiProvider, PromptMode } from '../../../shared';
+import type { AiExecutionMode, AiProvider, PromptMode } from '../../../shared';
 import { Icon } from '../../components/Icon';
 
 const AI_PROVIDER_OPTIONS: Array<{ value: AiProvider; label: string; short: string }> = [
@@ -20,6 +20,7 @@ interface PromptSelectorProps {
   omitOutputChapterTitles?: boolean;
   exportCombinedSourceChapters?: boolean;
   loading?: boolean;
+  executionMode?: AiExecutionMode;
   allowedAiProviders: AiProvider[];
   providerSelectionLocked?: boolean;
   batchChaptersCount?: number;
@@ -66,6 +67,7 @@ export function PromptSelector({
   omitOutputChapterTitles,
   exportCombinedSourceChapters,
   loading = false,
+  executionMode = 'web',
   allowedAiProviders,
   providerSelectionLocked = false,
   onModeChange,
@@ -82,22 +84,28 @@ export function PromptSelector({
           <span className="eyebrow">Bước 2</span>
           <h2 id="prompt-heading">Chọn phong cách dịch</h2>
         </div>
-        <div aria-label="Chatbot dùng cho tiến trình" className="provider-pool" role="group">
-          <div className="provider-pool__options">
-            {AI_PROVIDER_OPTIONS.map(({ value, label, short }) => (
-              <label key={value}>
-                <input
-                  aria-label={label}
-                  checked={allowedAiProviders.includes(value)}
-                  disabled={providerSelectionLocked || (allowedAiProviders.length === 1 && allowedAiProviders[0] === value)}
-                  onChange={() => onToggleAiProvider(value)}
-                  type="checkbox"
-                />
-                <span>{short}</span>
-              </label>
-            ))}
+        {executionMode === 'api' ? (
+          <div className="provider-pool provider-pool--api" role="status">
+            <span>Đang chạy qua Khóa API</span>
           </div>
-        </div>
+        ) : (
+          <div aria-label="Chatbot dùng cho tiến trình" className="provider-pool" role="group">
+            <div className="provider-pool__options">
+              {AI_PROVIDER_OPTIONS.map(({ value, label, short }) => (
+                <label key={value}>
+                  <input
+                    aria-label={label}
+                    checked={allowedAiProviders.includes(value)}
+                    disabled={providerSelectionLocked || (allowedAiProviders.length === 1 && allowedAiProviders[0] === value)}
+                    onChange={() => onToggleAiProvider(value)}
+                    type="checkbox"
+                  />
+                  <span>{short}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="prompt-list prompt-list--genres">

@@ -229,6 +229,9 @@ export interface TranslationAutoExportBinding {
   omitOutputChapterTitles: boolean;
 }
 
+/** AI execution mode for a translation job (`web` browser automation vs REST `api`). */
+export type AiExecutionMode = 'web' | 'api';
+
 /** AI web service selected for a translation job. */
 export type AiProvider = 'chatgpt' | 'qwen' | 'deepseek' | 'kimi' | 'gemini';
 
@@ -238,6 +241,7 @@ export interface TranslationJob {
   updatedAt: string;
   status: TranslationJobStatus;
   aiProvider: AiProvider;
+  executionMode?: AiExecutionMode;
   /** Fixed provider pool chosen when this job was created. */
   allowedAiProviders?: AiProvider[];
   /** Outside-pool provider currently armed for one failed segment only. */
@@ -281,6 +285,7 @@ export interface TranslationJobSnapshot {
   updatedAt: string;
   status: TranslationJobStatus;
   aiProvider: AiProvider;
+  executionMode?: AiExecutionMode;
   allowedAiProviders?: AiProvider[];
   manualRescueProvider?: AiProvider;
   totalSegments: number;

@@ -22,7 +22,9 @@ import type {
   StorySourceProgress,
   TranslationActivityEntry,
   TranslationJobSnapshot,
+  AiExecutionMode,
   AiProvider,
+  GeminiKeyTestResult,
   StoryMemory,
 } from '../shared';
 import {
@@ -139,6 +141,26 @@ const DEFAULT_SPLIT_CONFIG: SplitConfig = {
 
 const DEFAULT_PROMPTS = { period: '', modern: '', ancient: '', cultivation: '' };
 const COLOR_THEME_STORAGE_KEY = 'tool-dich-truyen:color-theme';
+const API_MODEL_STORAGE_KEY = 'tool-dich-truyen:api-model';
+const DEFAULT_GEMINI_API_MODEL = 'gemini-3.5-flash-lite';
+const DEEPSEEK_API_MODEL = 'deepseek-chat';
+const API_MODEL_OPTIONS = [
+  { id: 'deepseek-chat', label: 'DeepSeek V3 (Khuyên dùng - Rẻ nhất)' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Khuyên dùng - 500 lượt/ngày)' },
+  { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite (Dự phòng - 500 lượt/ngày)' },
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Bản chất lượng cao - 20 lượt/ngày)' },
+] as const;
+
+function maskApiKey(key: string): string {
+  return key.length > 12 ? `${key.slice(0, 8)}...${key.slice(-5)}` : key;
+}
+
+function parseApiKeyInput(raw: string): string[] {
+  return raw
+    .split(/[\r\n,;]+/gu)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 5);
+}
 
 type ExportableChapter = FinalChapterExportInput;
 interface ExportRange {
@@ -474,6 +496,28 @@ export default function App() {
   const [prompts, setPrompts] = useState(DEFAULT_PROMPTS);
   const [splitConfig, setSplitConfig] = useState<SplitConfig>(DEFAULT_SPLIT_CONFIG);
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
+  const [executionMode, setExecutionMode] = useState<AiExecutionMode>('web');
+  const [apiModel, setApiModel] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(API_MODEL_STORAGE_KEY) || DEFAULT_GEMINI_API_MODEL;
+    } catch {
+      return DEFAULT_GEMINI_API_MODEL;
+    }
+  });
+  const [geminiApiKeys, setGeminiApiKeys] = useState<string[]>([]);
+  const [deepseekApiKeys, setDeepseekApiKeys] = useState<string[]>([]);
+  const [deepseekBalances, setDeepseekBalances] = useState<Record<string, string>>({});
+  const [keyStatusMap, setKeyStatusMap] = useState<Record<string, GeminiKeyTestResult>>({});
+  const [apiTesting, setApiTesting] = useState(false);
+  const [apiAccountTab, setApiAccountTab] = useState<'gemini' | 'deepseek'>(() => {
+    try {
+      return window.localStorage.getItem(API_MODEL_STORAGE_KEY) === DEEPSEEK_API_MODEL ? 'deepseek' : 'gemini';
+    } catch {
+      return 'gemini';
+    }
+  });
+  const [newKeyInput, setNewKeyInput] = useState('');
+  const [newDeepseekKeyInput, setNewDeepseekKeyInput] = useState('');
   const [aiProvider, setAiProvider] = useState<AiProvider>('chatgpt');
   const [allowedAiProviders, setAllowedAiProviders] = useState<AiProvider[]>(['chatgpt']);
   const [savedAccounts, setSavedAccounts] = useState<StoryAccountSummary[]>([]);
@@ -949,6 +993,16 @@ export default function App() {
     setCompletedSegments(job.completedSegments);
     // An older checkpoint may predate a provider field entirely; never let that
     // blank out the selection the rest of the interface depends on.
+    if (job.executionMode === 'api') {
+      setExecutionMode('api');
+      if (job.aiProvider === 'deepseek') {
+        setApiModel(DEEPSEEK_API_MODEL);
+        setApiAccountTab('deepseek');
+      } else if (job.aiProvider === 'gemini') {
+        setApiAccountTab('gemini');
+        setApiModel((current) => current === DEEPSEEK_API_MODEL ? DEFAULT_GEMINI_API_MODEL : current);
+      }
+    }
     if (isAiProvider(job.aiProvider)) setAiProvider(job.aiProvider);
     if (job.allowedAiProviders?.length) setAllowedAiProviders([...job.allowedAiProviders]);
     else if (job.status === 'paused') setAllowedAiProviders([...ALL_AI_PROVIDERS]);
@@ -1346,6 +1400,54 @@ export default function App() {
 
   useEffect(() => {
     if (!appAvailable) return;
+    let alive = true;
+    const api = getStoryTool();
+    void (async () => {
+      const [geminiResult, deepseekResult] = await Promise.allSettled([
+        api.getGeminiApiConfig?.(),
+        api.getDeepSeekApiConfig?.(),
+      ]);
+      if (!alive) return;
+      const geminiCfg = geminiResult.status === 'fulfilled' ? geminiResult.value : undefined;
+      const deepseekCfg = deepseekResult.status === 'fulfilled' ? deepseekResult.value : undefined;
+      if (geminiCfg) setGeminiApiKeys(geminiCfg.apiKeys ?? []);
+      if (deepseekCfg) {
+        const dsKeys = deepseekCfg.apiKeys ?? [];
+        setDeepseekApiKeys(dsKeys);
+        for (const key of dsKeys) {
+          void api.checkDeepSeekBalance?.({ apiKey: key }).then((balance) => {
+            if (alive && balance) setDeepseekBalances((prev) => ({ ...prev, [key]: balance }));
+          }).catch(() => undefined);
+        }
+      }
+      const persistedMode: AiExecutionMode | undefined =
+        geminiCfg?.executionMode === 'api' || deepseekCfg?.executionMode === 'api'
+          ? 'api'
+          : (geminiCfg?.executionMode === 'web' || deepseekCfg?.executionMode === 'web')
+            ? 'web'
+            : undefined;
+      if (persistedMode) setExecutionMode(persistedMode);
+      let storedModel = '';
+      try {
+        storedModel = window.localStorage.getItem(API_MODEL_STORAGE_KEY) || '';
+      } catch {
+        storedModel = '';
+      }
+      const nextGeminiModel = geminiCfg?.model && geminiCfg.model !== DEEPSEEK_API_MODEL
+        ? geminiCfg.model
+        : DEFAULT_GEMINI_API_MODEL;
+      const resolvedModel = storedModel
+        || ((deepseekCfg?.apiKeys?.length ?? 0) > 0 && (geminiCfg?.apiKeys?.length ?? 0) === 0
+          ? DEEPSEEK_API_MODEL
+          : nextGeminiModel);
+      setApiModel(resolvedModel);
+      setApiAccountTab(resolvedModel === DEEPSEEK_API_MODEL ? 'deepseek' : 'gemini');
+    })();
+    return () => { alive = false; };
+  }, [appAvailable]);
+
+  useEffect(() => {
+    if (!appAvailable) return;
     try {
       return getStoryTool().onStorySourceProgress((progress) => {
         setStoryProgress(progress);
@@ -1539,23 +1641,210 @@ export default function App() {
     }
   };
 
+  const toggleExecutionMode = async () => {
+    if (
+      !appAvailable
+      || ['running', 'cancelling'].includes(translationState)
+      || (Boolean(activeJobId) && translationState === 'paused')
+    ) return;
+    const nextMode: AiExecutionMode = executionMode === 'api' ? 'web' : 'api';
+    setExecutionMode(nextMode);
+    if (nextMode === 'api') {
+      setApiAccountTab(apiModel === DEEPSEEK_API_MODEL ? 'deepseek' : 'gemini');
+    }
+    const api = getStoryTool();
+    try {
+      await Promise.all([
+        api.configureGeminiApi?.({ executionMode: nextMode }),
+        api.configureDeepSeekApi?.({ executionMode: nextMode }),
+      ]);
+      setAppNotice(
+        nextMode === 'api'
+          ? `Đã chuyển sang chế độ Khóa API (${apiModel === DEEPSEEK_API_MODEL ? 'DeepSeek V3 API' : 'Gemini API'}).`
+          : 'Đã chuyển sang chế độ AI Web.',
+      );
+    } catch (error) {
+      setAppNotice(error instanceof Error ? error.message : 'Không thể chuyển chế độ AI.');
+    }
+  };
+
+  const handleApiModelChange = async (newModel: string) => {
+    setApiModel(newModel);
+    const isDeepSeek = newModel === DEEPSEEK_API_MODEL;
+    setApiAccountTab(isDeepSeek ? 'deepseek' : 'gemini');
+    try {
+      window.localStorage.setItem(API_MODEL_STORAGE_KEY, newModel);
+    } catch {
+      // Ignore storage failures in locked environments.
+    }
+    if (!appAvailable) return;
+    const api = getStoryTool();
+    try {
+      if (isDeepSeek) {
+        await api.configureDeepSeekApi?.({ model: newModel });
+      } else {
+        await api.configureGeminiApi?.({ model: newModel });
+      }
+      setAppNotice(`Đã chọn model API: ${newModel}`);
+    } catch (error) {
+      setAppNotice(error instanceof Error ? error.message : 'Không thể lưu model API.');
+    }
+  };
+
+  const refreshDeepSeekBalance = async (key: string) => {
+    if (!key || !appAvailable) return;
+    const api = getStoryTool();
+    if (!api.checkDeepSeekBalance) return;
+    setAppNotice('Đang kiểm tra số dư DeepSeek...');
+    try {
+      const balance = await api.checkDeepSeekBalance({ apiKey: key });
+      setDeepseekBalances((prev) => ({ ...prev, [key]: balance }));
+      setAppNotice(`Số dư DeepSeek (${maskApiKey(key)}): ${balance}`);
+    } catch (error) {
+      setAppNotice(error instanceof Error ? error.message : 'Không kiểm tra được số dư DeepSeek.');
+    }
+  };
+
+  const addApiKeys = async (providerTab: 'gemini' | 'deepseek') => {
+    const isDeepSeek = providerTab === 'deepseek';
+    const raw = isDeepSeek ? newDeepseekKeyInput : newKeyInput;
+    const label = isDeepSeek ? 'DeepSeek' : 'Gemini';
+    const parsed = parseApiKeyInput(raw);
+    if (parsed.length === 0) {
+      setAppNotice(`Vui lòng nhập ít nhất 1 ${label} API key hợp lệ.`);
+      return;
+    }
+    const existing = isDeepSeek ? deepseekApiKeys : geminiApiKeys;
+    const combined = Array.from(new Set([...existing, ...parsed]));
+    if (isDeepSeek) {
+      setDeepseekApiKeys(combined);
+      setNewDeepseekKeyInput('');
+      if (appAvailable) {
+        await getStoryTool().configureDeepSeekApi?.({ apiKeys: combined }).catch(() => undefined);
+        for (const key of parsed) void refreshDeepSeekBalance(key);
+      }
+    } else {
+      setGeminiApiKeys(combined);
+      setNewKeyInput('');
+      if (appAvailable) {
+        await getStoryTool().configureGeminiApi?.({ apiKeys: combined }).catch(() => undefined);
+      }
+    }
+    setAppNotice(`Đã thêm ${parsed.length} ${label} API key mới.`);
+  };
+
+  const removeApiKey = async (providerTab: 'gemini' | 'deepseek', keyToRemove: string) => {
+    const isDeepSeek = providerTab === 'deepseek';
+    const existing = isDeepSeek ? deepseekApiKeys : geminiApiKeys;
+    const updated = existing.filter((key) => key !== keyToRemove);
+    if (isDeepSeek) {
+      setDeepseekApiKeys(updated);
+      if (appAvailable) {
+        await getStoryTool().configureDeepSeekApi?.({ apiKeys: updated }).catch(() => undefined);
+      }
+    } else {
+      setGeminiApiKeys(updated);
+      if (appAvailable) {
+        await getStoryTool().configureGeminiApi?.({ apiKeys: updated }).catch(() => undefined);
+      }
+    }
+    setAppNotice(`Đã xóa 1 ${isDeepSeek ? 'DeepSeek' : 'Gemini'} API key. Còn lại ${updated.length} key.`);
+  };
+
+  const handleAddNewDeepSeekKeys = () => addApiKeys('deepseek');
+  const removeDeepSeekKey = (key: string) => removeApiKey('deepseek', key);
+  const handleAddNewGeminiKeys = () => addApiKeys('gemini');
+  const removeGeminiKey = (key: string) => removeApiKey('gemini', key);
+
+  const testSingleGeminiKey = async (key: string) => {
+    if (!appAvailable || !key) return;
+    const api = getStoryTool();
+    if (!api.testGeminiApiKey) return;
+    setApiTesting(true);
+    try {
+      const targetModel = apiModel === DEEPSEEK_API_MODEL ? DEFAULT_GEMINI_API_MODEL : apiModel;
+      const result = await api.testGeminiApiKey({ apiKey: key, model: targetModel });
+      setKeyStatusMap((prev) => ({ ...prev, [key]: result }));
+      setAppNotice(`Kiểm tra key ${maskApiKey(key)}: ${result.message}`);
+    } catch (error) {
+      setAppNotice(error instanceof Error ? error.message : 'Không kiểm tra được Gemini API key.');
+    } finally {
+      setApiTesting(false);
+    }
+  };
+
+  const testAllGeminiKeys = async () => {
+    if (!appAvailable || geminiApiKeys.length === 0) {
+      setAppNotice('Chưa có Gemini API key nào để kiểm tra.');
+      return;
+    }
+    const api = getStoryTool();
+    if (!api.testGeminiApiKey) return;
+    setApiTesting(true);
+    setAppNotice(`Đang kiểm tra ${geminiApiKeys.length} Gemini API key...`);
+    try {
+      const targetModel = apiModel === DEEPSEEK_API_MODEL ? DEFAULT_GEMINI_API_MODEL : apiModel;
+      let readyCount = 0;
+      for (const key of geminiApiKeys) {
+        const result = await api.testGeminiApiKey({ apiKey: key, model: targetModel });
+        setKeyStatusMap((prev) => ({ ...prev, [key]: result }));
+        if (result.status === 'ready') readyCount += 1;
+      }
+      setAppNotice(`Đã kiểm tra xong ${geminiApiKeys.length} Gemini key: ${readyCount} key sẵn sàng.`);
+    } catch (error) {
+      setAppNotice(error instanceof Error ? error.message : 'Kiểm tra Gemini API key gặp lỗi.');
+    } finally {
+      setApiTesting(false);
+    }
+  };
+
   const beginTranslation = async (sourceText: string, automaticExportDirectory = '', sourceChapters: import('../shared/types').TranslationSourceChapter[] = []) => {
     if (!sourceText.trim()) return;
-    // Nothing can be translated without a saved login for the selected bot. Ask
-    // the main process rather than trusting the list rendered here: an account
-    // removed a moment ago must not be used. The click stays allowed and instead
-    // explains what to do and opens the panel.
-    const latestAccounts = await getStoryTool().listAccounts?.().catch(() => undefined);
-    if (latestAccounts) applyAccounts(latestAccounts);
-    const knownAccounts = latestAccounts?.accounts ?? savedAccounts;
-    if (!knownAccounts.some((account) => account.provider === aiProvider)) {
-      setAppNotice(
-        `Chưa có tài khoản nào cho ${aiProviderLabel(aiProvider)}. `
-        + 'Hãy bấm "Thêm tài khoản" để đăng nhập trước khi bắt đầu dịch.',
-      );
-      setIsAccountsOpen(true);
-      void refreshAccounts();
-      return;
+    const isApiMode = executionMode === 'api';
+    const isApiDeepSeek = apiModel === DEEPSEEK_API_MODEL;
+    if (isApiMode) {
+      const api = getStoryTool();
+      let latestGeminiKeys = geminiApiKeys;
+      let latestDeepSeekKeys = deepseekApiKeys;
+      if (isApiDeepSeek && api.getDeepSeekApiConfig) {
+        const cfg = await api.getDeepSeekApiConfig().catch(() => undefined);
+        if (cfg) {
+          latestDeepSeekKeys = cfg.apiKeys ?? [];
+          setDeepseekApiKeys(latestDeepSeekKeys);
+        }
+      } else if (!isApiDeepSeek && api.getGeminiApiConfig) {
+        const cfg = await api.getGeminiApiConfig().catch(() => undefined);
+        if (cfg) {
+          latestGeminiKeys = cfg.apiKeys ?? [];
+          setGeminiApiKeys(latestGeminiKeys);
+        }
+      }
+      const activeKeys = isApiDeepSeek ? latestDeepSeekKeys : latestGeminiKeys;
+      if (activeKeys.length === 0) {
+        setApiAccountTab(isApiDeepSeek ? 'deepseek' : 'gemini');
+        setAppNotice(
+          `Chưa có ${isApiDeepSeek ? 'DeepSeek' : 'Gemini'} API key nào. Hãy dán API key trong mục Tài khoản trước khi bắt đầu dịch.`,
+        );
+        setIsAccountsOpen(true);
+        return;
+      }
+    } else {
+      // Nothing can be translated without a saved login for the selected bot. Ask
+      // the main process rather than trusting the list rendered here: an account
+      // removed a moment ago must not be used. The click stays allowed and instead
+      // explains what to do and opens the panel.
+      const latestAccounts = await getStoryTool().listAccounts?.().catch(() => undefined);
+      if (latestAccounts) applyAccounts(latestAccounts);
+      const knownAccounts = latestAccounts?.accounts ?? savedAccounts;
+      if (!knownAccounts.some((account) => account.provider === aiProvider)) {
+        setAppNotice(
+          `Chưa có tài khoản nào cho ${aiProviderLabel(aiProvider)}. `
+          + 'Hãy bấm "Thêm tài khoản" để đăng nhập trước khi bắt đầu dịch.',
+        );
+        setIsAccountsOpen(true);
+        void refreshAccounts();
+        return;
+      }
     }
     activeJobRef.current = '';
     setActiveJobId('');
@@ -1625,10 +1914,13 @@ export default function App() {
           updatedAt: pendingStartedAt,
         } satisfies RendererDraft);
       }
-      const effectiveAllowedAiProviders = allowedAiProviders.includes(aiProvider)
-        ? [...allowedAiProviders]
-        : [aiProvider];
-      if (!allowedAiProviders.includes(aiProvider)) {
+      const effectiveAiProvider: AiProvider = executionMode === 'api'
+        ? (apiModel === DEEPSEEK_API_MODEL ? 'deepseek' : 'gemini')
+        : aiProvider;
+      const effectiveAllowedAiProviders: AiProvider[] = executionMode === 'api'
+        ? [effectiveAiProvider]
+        : (allowedAiProviders.includes(aiProvider) ? [...allowedAiProviders] : [aiProvider]);
+      if (executionMode === 'web' && !allowedAiProviders.includes(aiProvider)) {
         setAllowedAiProviders(effectiveAllowedAiProviders);
       }
       const result = await getStoryTool().startTranslation({
@@ -1636,7 +1928,8 @@ export default function App() {
         sourceChapters,
         source: sourceText,
         promptMode,
-        ...(aiProvider === 'chatgpt' ? {} : { aiProvider }),
+        executionMode,
+        ...(effectiveAiProvider === 'chatgpt' ? {} : { aiProvider: effectiveAiProvider }),
         allowedAiProviders: effectiveAllowedAiProviders,
         customPrompt: customPrompt.trim().length > 0 ? customPrompt.trim().slice(0, 8000) : undefined,
         ...(storyMemory ? { memory: storyMemory } : {}),
@@ -1645,13 +1938,13 @@ export default function App() {
         settings: {
           maxRetries: 3,
           maxCharsPerSegment: 12_000,
-          responseTimeoutMs: aiProvider === 'deepseek'
+          responseTimeoutMs: effectiveAiProvider === 'deepseek'
             ? 1_200_000
-            : aiProvider === 'qwen'
+            : effectiveAiProvider === 'qwen'
               ? 720_000
-              : aiProvider === 'kimi'
+              : effectiveAiProvider === 'kimi'
                 ? 600_000
-                : aiProvider === 'gemini'
+                : effectiveAiProvider === 'gemini'
                   ? 1_200_000
                   : 480_000,
         },
@@ -2590,8 +2883,21 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const connectionInfo = connectionPresentation(connection, aiProvider);
-  const providerLabel = aiProviderLabel(aiProvider);
+  const isApiDeepSeekSelected = apiModel === DEEPSEEK_API_MODEL;
+  const activeApiKeyCount = isApiDeepSeekSelected ? deepseekApiKeys.length : geminiApiKeys.length;
+  const connectionInfo = executionMode === 'api'
+    ? {
+        label: activeApiKeyCount > 0
+          ? `${isApiDeepSeekSelected ? 'DeepSeek API' : 'Gemini API'} · ${activeApiKeyCount} key`
+          : `${isApiDeepSeekSelected ? 'DeepSeek API' : 'Gemini API'} · Chưa có key`,
+        tone: activeApiKeyCount > 0 ? ('success' as const) : ('warning' as const),
+      }
+    : connectionPresentation(connection, aiProvider);
+  const providerLabel = executionMode === 'api'
+    ? (isApiDeepSeekSelected ? 'DeepSeek V3 API' : 'Gemini API')
+    : aiProviderLabel(aiProvider);
+  const modeSwitchLocked = ['running', 'cancelling'].includes(translationState)
+    || (Boolean(activeJobId) && translationState === 'paused');
   const providerAccounts = savedAccounts.filter((account) => account.provider === aiProvider);
   const activeAccountRow = savedAccounts.find((account) => account.id === activeAccountId)
     ?? providerAccounts[0];
@@ -2685,37 +2991,77 @@ export default function App() {
         <div className="connection-box">
           <div className="connection-box__identity">
             <div className="connection-box__status-row">
-              <StatusPill tone={connectionInfo.tone} pulse={connection === 'connecting'}>{connectionInfo.label}</StatusPill>
-              <div className="ai-provider-switch" aria-label="AI dùng để dịch" role="radiogroup">
-                {ALL_AI_PROVIDERS.map((provider) => {
-                  const outsideFixedPool = !allowedAiProviders.includes(provider);
-                  const canUseOutsidePoolForFailure = translationState === 'error';
-                  const usableAccounts = savedAccounts.filter((account) => account.provider === provider && accountUsable(account)).length;
-                  const disabled = !appAvailable
-                    || ['running', 'cancelling'].includes(translationState)
-                    || (translationState === 'paused' && outsideFixedPool)
-                    || (Boolean(activeJobId) && outsideFixedPool && !canUseOutsidePoolForFailure);
-                  return (
+              <StatusPill tone={connectionInfo.tone} pulse={executionMode === 'web' && connection === 'connecting'}>{connectionInfo.label}</StatusPill>
+              <button
+                className={`mode-switch-pill${executionMode === 'api' ? ' is-api' : ''}`}
+                data-api-mode-switch="true"
+                disabled={!appAvailable || modeSwitchLocked}
+                onClick={() => void toggleExecutionMode()}
+                title={executionMode === 'api' ? 'Đang dùng Khóa API · Bấm để chuyển sang AI Web' : 'Đang dùng AI Web · Bấm để chuyển sang Khóa API'}
+                type="button"
+              >
+                {executionMode === 'api' ? '⚡ Khóa API' : '🌐 AI Web'}
+              </button>
+              {executionMode === 'api' ? (
+                <div className="api-toolbar-controls" role="group" aria-label="Cấu hình API dịch truyện">
+                  <select
+                    aria-label="Model API"
+                    className="api-dropdown"
+                    disabled={!appAvailable || modeSwitchLocked}
+                    value={apiModel}
+                    onChange={(event) => void handleApiModelChange(event.target.value)}
+                  >
+                    {API_MODEL_OPTIONS.map((option) => (
+                      <option key={option.id} value={option.id}>{option.label}</option>
+                    ))}
+                  </select>
                   <button
-                    aria-checked={aiProvider === provider}
-                    className={`${aiProvider === provider ? 'is-active' : ''}${outsideFixedPool ? ' is-excluded' : ''}`}
-                    disabled={disabled}
-                    key={provider}
-                    onClick={() => void changeAiProvider(provider)}
-                    role="radio"
+                    className="button button--tiny button--secondary"
+                    onClick={() => {
+                      setApiAccountTab(isApiDeepSeekSelected ? 'deepseek' : 'gemini');
+                      setIsAccountsOpen(true);
+                      setIsSupportedSitesOpen(false);
+                    }}
+                    title="Quản lý API key"
                     type="button"
                   >
-                    {aiProviderLabel(provider)}
-                    {usableAccounts > 0 && <span className="ai-provider-switch__ok" aria-label={`${usableAccounts} tài khoản hoạt động`}>{usableAccounts}</span>}
+                    {activeApiKeyCount} Key
                   </button>
-                  );
-                })}
-              </div>
+                </div>
+              ) : (
+                <div className="ai-provider-switch" aria-label="AI dùng để dịch" role="radiogroup">
+                  {ALL_AI_PROVIDERS.map((provider) => {
+                    const outsideFixedPool = !allowedAiProviders.includes(provider);
+                    const canUseOutsidePoolForFailure = translationState === 'error';
+                    const usableAccounts = savedAccounts.filter((account) => account.provider === provider && accountUsable(account)).length;
+                    const disabled = !appAvailable
+                      || ['running', 'cancelling'].includes(translationState)
+                      || (translationState === 'paused' && outsideFixedPool)
+                      || (Boolean(activeJobId) && outsideFixedPool && !canUseOutsidePoolForFailure);
+                    return (
+                    <button
+                      aria-checked={aiProvider === provider}
+                      className={`${aiProvider === provider ? 'is-active' : ''}${outsideFixedPool ? ' is-excluded' : ''}`}
+                      disabled={disabled}
+                      key={provider}
+                      onClick={() => void changeAiProvider(provider)}
+                      role="radio"
+                      type="button"
+                    >
+                      {aiProviderLabel(provider)}
+                      {usableAccounts > 0 && <span className="ai-provider-switch__ok" aria-label={`${usableAccounts} tài khoản hoạt động`}>{usableAccounts}</span>}
+                    </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
             <small>
-              {activeAccountRow
-                ? `Tài khoản: ${activeAccountRow.label}${activeAccountRow.email ? ` · ${activeAccountRow.email}` : ''}`
-                : 'Phiên đăng nhập được lưu cục bộ trên máy này.'}
+              {executionMode === 'api'
+                ? `Chế độ Khóa API · Model: ${apiModel}`
+                : activeAccountRow
+                  ? `Tài khoản: ${activeAccountRow.label}${activeAccountRow.email ? ` · ${activeAccountRow.email}` : ''}`
+                  : 'Phiên đăng nhập được lưu cục bộ trên máy này.'}
             </small>
           </div>
           <button
@@ -2764,119 +3110,311 @@ export default function App() {
               <div className="account-panel" role="dialog" aria-label="Tài khoản đã lưu">
                 <div className="account-panel__head">
                   <strong>Tài khoản</strong>
-                  <span className="account-panel__count">{providerAccounts.length} tài khoản</span>
-                  <span className="account-panel__hint">
-                    Xoay vòng theo thứ tự, không quay lại tài khoản đã lỗi
+                  <span className="account-panel__count">
+                    {executionMode === 'api'
+                      ? `${apiAccountTab === 'deepseek' ? deepseekApiKeys.length : geminiApiKeys.length} key`
+                      : `${providerAccounts.length} tài khoản`}
                   </span>
+                  <span className="account-panel__hint">
+                    {executionMode === 'api'
+                      ? (apiAccountTab === 'deepseek' ? 'API DeepSeek V3 · Hiển thị số dư theo thời gian thực' : 'Xoay vòng theo thứ tự key Gemini')
+                      : 'Xoay vòng theo thứ tự, không quay lại tài khoản đã lỗi'}
+                  </span>
+                  <button
+                    className={`button button--tiny ${executionMode === 'api' ? 'button--primary' : 'button--secondary'}`}
+                    data-api-mode-switch="true"
+                    disabled={!appAvailable || modeSwitchLocked}
+                    onClick={() => void toggleExecutionMode()}
+                    style={{ marginLeft: 'auto' }}
+                    title="Chuyển giữa chế độ AI Web và Khóa API"
+                    type="button"
+                  >
+                    {executionMode === 'api' ? '⚡ Khóa API' : '🌐 AI Web'}
+                  </button>
                 </div>
-                <div className="account-panel__bots">
-                  {ALL_AI_PROVIDERS.map((provider) => (
-                    <button
-                      aria-current={provider === aiProvider}
-                      className={provider === aiProvider ? 'is-current' : ''}
-                      key={provider}
-                      onClick={() => void changeAiProvider(provider)}
-                      type="button"
-                    >
-                      {aiProviderLabel(provider)}
-                      <b>{savedAccounts.filter((account) => account.provider === provider && accountUsable(account)).length}/{savedAccounts.filter((account) => account.provider === provider).length}</b>
-                    </button>
-                  ))}
-                </div>
-                <div className="account-panel__rows">
-                  {providerAccounts.length === 0 && (
-                    <p className="account-panel__empty">
-                      Chưa có tài khoản nào. Bấm “Thêm tài khoản”, đăng nhập trong cửa sổ vừa mở
-                      cho đến khi vào hẳn giao diện chính rồi đóng cửa sổ đó — tool sẽ tự động đọc và lưu tài khoản.
-                    </p>
-                  )}
-                  {providerAccounts.map((account) => {
-                    const tag = accountQuotaTag(account);
-                    const detail = [account.email, account.plan].filter(Boolean).join(' · ');
-                    return (
-                      <div
-                        className={`account-row${account.id === activeAccountId ? ' is-active' : ''}${tag.tone === 'warn' ? ' is-blocked' : ''}`}
-                        key={account.id}
+                <div className="account-panel__bots" data-api-bot-tabs="true">
+                  {executionMode === 'api' ? (
+                    <>
+                      <button
+                        aria-current={apiAccountTab === 'gemini'}
+                        className={apiAccountTab === 'gemini' ? 'is-current' : ''}
+                        onClick={() => setApiAccountTab('gemini')}
+                        type="button"
                       >
-                        <span className={`account-row__radio${account.id === activeAccountId ? ' is-on' : ''}`} aria-hidden="true" />
-                        <span className="account-row__who">
-                          {editingAccountId === account.id ? (
-                            <input
-                              aria-label={`Đặt tên cho tài khoản ${account.label}`}
-                              autoFocus
-                              onChange={(event) => setEditingLabel(event.target.value)}
-                              onKeyDown={(event) => {
-                                if (event.key === 'Enter') void saveAccountLabel(account.id);
-                                if (event.key === 'Escape') setEditingAccountId('');
-                              }}
-                              value={editingLabel}
-                            />
-                          ) : (
-                            <>
-                              <b>{account.label}</b>
-                              <span>
-                                {detail || (account.id === activeAccountId ? 'đang dùng' : 'đã lưu trên máy')}
-                              </span>
-                            </>
-                          )}
-                        </span>
-                        <span className={`account-tag account-tag--${tag.tone}`}>{tag.text}</span>
-                        <span className="account-row__actions">
-                          <button
-                            aria-label={`Đặt tên cho tài khoản ${account.label}`}
-                            className="button button--ghost"
-                            disabled={accountsBusy}
-                            onClick={() => {
-                              setEditingAccountId(account.id);
-                              setEditingLabel(account.label);
-                            }}
-                            type="button"
-                          >
-                            <Icon name="edit" />
-                          </button>
-                          <button
-                            aria-label={`Chọn tài khoản ${account.label}`}
-                            className="button button--ghost"
-                            disabled={accountsBusy || account.id === activeAccountId}
-                            onClick={() => void chooseAccount(account.id)}
-                            type="button"
-                          >
-                            <Icon name="check" />
-                          </button>
-                          <button
-                            aria-label={`Xoá tài khoản ${account.label}`}
-                            className="button button--ghost"
-                            disabled={accountsBusy}
-                            onClick={() => void removeSavedAccount(account.id)}
-                            type="button"
-                          >
-                            <Icon name="trash" />
-                          </button>
-                        </span>
-                      </div>
-                    );
-                  })}
+                        Gemini Key
+                        <b>{geminiApiKeys.length}</b>
+                      </button>
+                      <button
+                        aria-current={apiAccountTab === 'deepseek'}
+                        className={apiAccountTab === 'deepseek' ? 'is-current' : ''}
+                        onClick={() => setApiAccountTab('deepseek')}
+                        type="button"
+                      >
+                        DeepSeek Key
+                        <b>{deepseekApiKeys.length}</b>
+                      </button>
+                    </>
+                  ) : (
+                    ALL_AI_PROVIDERS.map((provider) => (
+                      <button
+                        aria-current={provider === aiProvider}
+                        className={provider === aiProvider ? 'is-current' : ''}
+                        key={provider}
+                        onClick={() => void changeAiProvider(provider)}
+                        type="button"
+                      >
+                        {aiProviderLabel(provider)}
+                        <b>{savedAccounts.filter((account) => account.provider === provider && accountUsable(account)).length}/{savedAccounts.filter((account) => account.provider === provider).length}</b>
+                      </button>
+                    ))
+                  )}
                 </div>
-                <div className="account-panel__foot">
-                  <button className="button button--primary" disabled={accountsBusy} onClick={() => void addAccount()} type="button">
-                    <Icon name="sparkles" /> Thêm tài khoản
-                  </button>
-                  <button
-                    className="button button--secondary"
-                    disabled={accountsBusy || connection === 'connecting'}
-                    onClick={() => void connectAi()}
-                    type="button"
-                  >
-                    <Icon name="link" /> Kiểm tra kết nối
-                  </button>
-                  <button
-                    className="button button--secondary"
-                    disabled={accountsBusy || translationState === 'running' || translationState === 'cancelling'}
-                    onClick={() => void cleanupJunk()}
-                    type="button"
-                  >
-                    <Icon name="refresh" /> Dọn rác
-                  </button>
+                <div className="account-panel__rows" data-api-rows-switch="true">
+                  {executionMode === 'api' ? (
+                    apiAccountTab === 'deepseek' ? (
+                      deepseekApiKeys.length === 0 ? (
+                        <p className="account-panel__empty">
+                          Chưa có DeepSeek API key nào. Vui lòng dán key (`sk-...`) ở bên dưới rồi bấm Thêm Key.
+                        </p>
+                      ) : (
+                        deepseekApiKeys.map((key) => {
+                          const masked = maskApiKey(key);
+                          const balance = deepseekBalances[key] || 'Chưa đọc số dư';
+                          return (
+                            <div className="account-row is-active" key={key}>
+                              <span className="account-row__radio is-on" aria-hidden="true" />
+                              <span className="account-row__who">
+                                <b>{masked}</b>
+                                <span>DeepSeek V3 (deepseek-chat) · Trả phí qua token</span>
+                              </span>
+                              <span className="account-tag account-tag--ok">{balance}</span>
+                              <span className="account-row__actions">
+                                <button
+                                  aria-label={`Kiểm tra số dư ${masked}`}
+                                  className="button button--ghost"
+                                  onClick={() => void refreshDeepSeekBalance(key)}
+                                  title="Kiểm tra kết nối & đọc số dư"
+                                  type="button"
+                                >
+                                  <Icon name="sparkles" />
+                                </button>
+                                <button
+                                  aria-label={`Xoá key ${masked}`}
+                                  className="button button--ghost"
+                                  onClick={() => void removeDeepSeekKey(key)}
+                                  title="Xóa key này"
+                                  type="button"
+                                >
+                                  <Icon name="trash" />
+                                </button>
+                              </span>
+                            </div>
+                          );
+                        })
+                      )
+                    ) : geminiApiKeys.length === 0 ? (
+                      <p className="account-panel__empty">
+                        Chưa có Gemini API key nào. Vui lòng dán key (`AIza...`) ở bên dưới rồi bấm Thêm Key.
+                      </p>
+                    ) : (
+                      geminiApiKeys.map((key, index) => {
+                        const keyInfo = keyStatusMap[key];
+                        const masked = maskApiKey(key);
+                        const isReady = keyInfo?.status === 'ready';
+                        const isBlocked = keyInfo?.status === 'blocked' || keyInfo?.status === 'error';
+                        const isQuotaExceeded = keyInfo?.status === 'quota_exceeded';
+                        const statusTone = isReady ? 'ok' : isBlocked ? 'danger' : isQuotaExceeded ? 'warn' : 'idle';
+                        const statusLabel = isReady
+                          ? `(${keyInfo?.quota?.usedToday ?? 1}/${keyInfo?.quota?.rpd || 500})`
+                          : isBlocked
+                            ? 'Key lỗi'
+                            : isQuotaExceeded
+                              ? 'Hết quota'
+                              : 'Chưa test';
+                        return (
+                          <div className={`account-row${isReady ? ' is-active' : ''}`} key={key}>
+                            <span className={`account-row__radio${isReady ? ' is-on' : ''}`} aria-hidden="true" />
+                            <span className="account-row__who">
+                              <b>{masked}</b>
+                              <span>{keyInfo?.message || (index === 0 ? 'Key mặc định' : 'Key dự phòng xoay tua')}</span>
+                            </span>
+                            <span className={`account-tag account-tag--${statusTone}`}>{statusLabel}</span>
+                            <span className="account-row__actions">
+                              <button
+                                aria-label={`Kiểm tra key ${masked}`}
+                                className="button button--ghost"
+                                disabled={apiTesting}
+                                onClick={() => void testSingleGeminiKey(key)}
+                                title="Kiểm tra kết nối & hạn mức"
+                                type="button"
+                              >
+                                <Icon name="edit" />
+                              </button>
+                              <button
+                                aria-label={`Xoá key ${masked}`}
+                                className="button button--ghost"
+                                onClick={() => void removeGeminiKey(key)}
+                                title="Xóa key này"
+                                type="button"
+                              >
+                                <Icon name="trash" />
+                              </button>
+                            </span>
+                          </div>
+                        );
+                      })
+                    )
+                  ) : (
+                    <>
+                      {providerAccounts.length === 0 && (
+                        <p className="account-panel__empty">
+                          Chưa có tài khoản nào. Bấm “Thêm tài khoản”, đăng nhập trong cửa sổ vừa mở
+                          cho đến khi vào hẳn giao diện chính rồi đóng cửa sổ đó — tool sẽ tự động đọc và lưu tài khoản.
+                        </p>
+                      )}
+                      {providerAccounts.map((account) => {
+                        const tag = accountQuotaTag(account);
+                        const detail = [account.email, account.plan].filter(Boolean).join(' · ');
+                        return (
+                          <div
+                            className={`account-row${account.id === activeAccountId ? ' is-active' : ''}${tag.tone === 'warn' ? ' is-blocked' : ''}`}
+                            key={account.id}
+                          >
+                            <span className={`account-row__radio${account.id === activeAccountId ? ' is-on' : ''}`} aria-hidden="true" />
+                            <span className="account-row__who">
+                              {editingAccountId === account.id ? (
+                                <input
+                                  aria-label={`Đặt tên cho tài khoản ${account.label}`}
+                                  autoFocus
+                                  onChange={(event) => setEditingLabel(event.target.value)}
+                                  onKeyDown={(event) => {
+                                    if (event.key === 'Enter') void saveAccountLabel(account.id);
+                                    if (event.key === 'Escape') setEditingAccountId('');
+                                  }}
+                                  value={editingLabel}
+                                />
+                              ) : (
+                                <>
+                                  <b>{account.label}</b>
+                                  <span>
+                                    {detail || (account.id === activeAccountId ? 'đang dùng' : 'đã lưu trên máy')}
+                                  </span>
+                                </>
+                              )}
+                            </span>
+                            <span className={`account-tag account-tag--${tag.tone}`}>{tag.text}</span>
+                            <span className="account-row__actions">
+                              <button
+                                aria-label={`Đặt tên cho tài khoản ${account.label}`}
+                                className="button button--ghost"
+                                disabled={accountsBusy}
+                                onClick={() => {
+                                  setEditingAccountId(account.id);
+                                  setEditingLabel(account.label);
+                                }}
+                                type="button"
+                              >
+                                <Icon name="edit" />
+                              </button>
+                              <button
+                                aria-label={`Chọn tài khoản ${account.label}`}
+                                className="button button--ghost"
+                                disabled={accountsBusy || account.id === activeAccountId}
+                                onClick={() => void chooseAccount(account.id)}
+                                type="button"
+                              >
+                                <Icon name="check" />
+                              </button>
+                              <button
+                                aria-label={`Xoá tài khoản ${account.label}`}
+                                className="button button--ghost"
+                                disabled={accountsBusy}
+                                onClick={() => void removeSavedAccount(account.id)}
+                                type="button"
+                              >
+                                <Icon name="trash" />
+                              </button>
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </>
+                  )}
+                </div>
+                <div className="account-panel__foot" data-api-foot-switch="true">
+                  {executionMode === 'api' ? (
+                    apiAccountTab === 'deepseek' ? (
+                      <>
+                        <input
+                          aria-label="Nhập DeepSeek API key"
+                          className="api-key-panel__input"
+                          onChange={(event) => setNewDeepseekKeyInput(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') void handleAddNewDeepSeekKeys();
+                          }}
+                          placeholder="Dán DeepSeek API key (sk-...)..."
+                          value={newDeepseekKeyInput}
+                        />
+                        <button className="button button--primary button--tiny" onClick={() => void handleAddNewDeepSeekKeys()} type="button">
+                          <Icon name="sparkles" /> Thêm Key
+                        </button>
+                        <button
+                          className="button button--secondary button--tiny"
+                          onClick={() => { for (const key of deepseekApiKeys) void refreshDeepSeekBalance(key); }}
+                          title="Làm mới số dư tất cả key"
+                          type="button"
+                        >
+                          <Icon name="wand" /> Kiểm tra số dư
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <input
+                          aria-label="Nhập Gemini API key"
+                          className="api-key-panel__input"
+                          onChange={(event) => setNewKeyInput(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') void handleAddNewGeminiKeys();
+                          }}
+                          placeholder="Dán Gemini API key (AIzaSy...)..."
+                          value={newKeyInput}
+                        />
+                        <button className="button button--primary button--tiny" onClick={() => void handleAddNewGeminiKeys()} type="button">
+                          <Icon name="sparkles" /> Thêm Key
+                        </button>
+                        <button
+                          className="button button--secondary button--tiny"
+                          disabled={apiTesting}
+                          onClick={() => void testAllGeminiKeys()}
+                          type="button"
+                        >
+                          <Icon name="edit" /> Kiểm tra tất cả Key
+                        </button>
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <button className="button button--primary" disabled={accountsBusy} onClick={() => void addAccount()} type="button">
+                        <Icon name="sparkles" /> Thêm tài khoản
+                      </button>
+                      <button
+                        className="button button--secondary"
+                        disabled={accountsBusy || connection === 'connecting'}
+                        onClick={() => void connectAi()}
+                        type="button"
+                      >
+                        <Icon name="link" /> Kiểm tra kết nối
+                      </button>
+                      <button
+                        className="button button--secondary"
+                        disabled={accountsBusy || translationState === 'running' || translationState === 'cancelling'}
+                        onClick={() => void cleanupJunk()}
+                        type="button"
+                      >
+                        <Icon name="refresh" /> Dọn rác
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             )}
@@ -2998,6 +3536,7 @@ export default function App() {
           <PromptSelector
             allowedAiProviders={allowedAiProviders}
             customPrompt={customPrompt}
+            executionMode={executionMode}
             loading={promptsLoading}
             mode={promptMode}
             batchChaptersCount={batchChaptersCount}

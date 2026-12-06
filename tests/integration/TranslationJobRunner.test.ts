@@ -3360,4 +3360,58 @@ describe('TranslationJobRunner', () => {
     expect(memoryEmitted?.memory?.entities).toHaveLength(0)
     await expect(runner.get(jobId)).rejects.toThrow()
   }, 15_000)
+
+  it('executionMode="api" sử dụng API adapter trực tiếp và không khởi chạy trình duyệt Web AI', async () => {
+    const persistence = createPersistence()
+    const chatGptSelect = vi.fn().mockResolvedValue(undefined)
+    const chatGptEnsureReady = vi.fn().mockRejectedValue(new Error('Không được mở trình duyệt Web ở chế độ API'))
+    const chatGptStartConv = vi.fn().mockResolvedValue(undefined)
+    const chatGptSend = vi.fn().mockRejectedValue(new Error('Không được gọi chatGpt.sendAndWait ở chế độ API'))
+
+    const deepseekEnsureReady = vi.fn().mockResolvedValue(undefined)
+    const deepseekStartConv = vi.fn().mockResolvedValue(undefined)
+    const deepseekSend = vi.fn().mockResolvedValue('Chương 1\n\nCô khẽ đẩy cửa bước vào sân.')
+
+    const runner = new TranslationJobRunner({
+      chatGpt: {
+        selectProvider: chatGptSelect,
+        ensureReady: chatGptEnsureReady,
+        startNewConversation: chatGptStartConv,
+        sendAndWait: chatGptSend,
+        cancelGeneration: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+      },
+      deepseekApi: {
+        ensureReady: deepseekEnsureReady,
+        startNewConversation: deepseekStartConv,
+        sendAndWait: deepseekSend,
+        cancelGeneration: vi.fn().mockResolvedValue(undefined),
+      },
+      persistence,
+      validator: vi.fn(() => severeValidationResult(true)),
+    })
+
+    const completed = waitForEvent(runner, (event) => event.type === 'job-completed')
+    const { jobId } = await runner.start({
+      source: '第一章\n她轻轻推开门走进院子。',
+      promptMode: 'period',
+      resolvedPrompt: 'PROMPT DỊCH',
+      executionMode: 'api',
+      aiProvider: 'deepseek',
+      allowedAiProviders: ['deepseek'],
+    })
+    await completed
+
+    expect(deepseekEnsureReady).toHaveBeenCalledOnce()
+    expect(deepseekStartConv).toHaveBeenCalledOnce()
+    expect(deepseekSend).toHaveBeenCalledOnce()
+    expect(chatGptSelect).not.toHaveBeenCalled()
+    expect(chatGptEnsureReady).not.toHaveBeenCalled()
+    expect(chatGptStartConv).not.toHaveBeenCalled()
+    expect(chatGptSend).not.toHaveBeenCalled()
+
+    const snapshot = await runner.get(jobId)
+    expect(snapshot.executionMode).toBe('api')
+    expect(snapshot.aiProvider).toBe('deepseek')
+  }, 15_000)
 })

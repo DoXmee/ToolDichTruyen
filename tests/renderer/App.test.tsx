@@ -266,6 +266,7 @@ function installStoryTool(options: {
 afterEach(() => {
   cleanup();
   window.localStorage.removeItem('tool-dich-truyen:color-theme');
+  window.localStorage.removeItem('tool-dich-truyen:api-model');
   Reflect.deleteProperty(window, 'storyTool');
   vi.restoreAllMocks();
 });
@@ -2688,5 +2689,79 @@ describe('App renderer', () => {
       chapters: Array<{ content: string }>;
     };
     expect(sourceAggregateRequest.chapters.map((item) => item.content).join('\n')).not.toContain('mot1');
+  });
+
+  it('hiển thị nút chuyển AI Web ↔ Khóa API, quản lý API key và gửi đúng executionMode khi dịch', async () => {
+    let persistedMode: 'web' | 'api' = 'web';
+    let geminiKeys = ['AIzaSyTestExistingGeminiKey12345'];
+    let geminiModel = 'gemini-3.5-flash-lite';
+    let deepseekKeys: string[] = [];
+    let deepseekModel = 'deepseek-chat';
+
+    const harness = installStoryTool({ accounts: [] });
+    harness.api.getGeminiApiConfig = vi.fn(async () => ({
+      apiKeys: [...geminiKeys],
+      model: geminiModel,
+      batchChaptersCount: 2,
+      executionMode: persistedMode,
+    }));
+    harness.api.configureGeminiApi = vi.fn(async (req) => {
+      if (req.apiKeys) geminiKeys = [...req.apiKeys];
+      if (req.model) geminiModel = req.model;
+      if (req.executionMode) persistedMode = req.executionMode;
+      return { apiKeys: [...geminiKeys], model: geminiModel, batchChaptersCount: 2, executionMode: persistedMode };
+    });
+    harness.api.getDeepSeekApiConfig = vi.fn(async () => ({
+      apiKeys: [...deepseekKeys],
+      model: deepseekModel,
+      executionMode: persistedMode,
+    }));
+    harness.api.configureDeepSeekApi = vi.fn(async (req) => {
+      if (req.apiKeys) deepseekKeys = [...req.apiKeys];
+      if (req.model) deepseekModel = req.model;
+      if (req.executionMode) persistedMode = req.executionMode;
+      return { apiKeys: [...deepseekKeys], model: deepseekModel, executionMode: persistedMode };
+    });
+    harness.api.checkDeepSeekBalance = vi.fn(async () => '12.50 USD');
+
+    render(<App />);
+
+    const modeButton = await screen.findByRole('button', { name: /AI Web/u });
+    fireEvent.click(modeButton);
+
+    await waitFor(() => {
+      expect(harness.api.configureGeminiApi).toHaveBeenCalledWith({ executionMode: 'api' });
+      expect(harness.api.configureDeepSeekApi).toHaveBeenCalledWith({ executionMode: 'api' });
+      expect(screen.getByRole('button', { name: /Khóa API/u })).toBeInTheDocument();
+    });
+
+    const modelSelect = screen.getByLabelText('Model API');
+    fireEvent.change(modelSelect, { target: { value: 'deepseek-chat' } });
+    await waitFor(() => {
+      expect(harness.api.configureDeepSeekApi).toHaveBeenCalledWith({ model: 'deepseek-chat' });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tài khoản' }));
+    expect(await screen.findByRole('dialog', { name: 'Tài khoản đã lưu' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Nhập DeepSeek API key'), { target: { value: 'sk-test-deepseek-key-999999' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Thêm Key' }));
+
+    await waitFor(() => {
+      expect(harness.api.configureDeepSeekApi).toHaveBeenCalledWith({ apiKeys: ['sk-test-deepseek-key-999999'] });
+      expect(screen.getByText('12.50 USD')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tài khoản' }));
+    fireEvent.change(screen.getByLabelText('Nội dung tiếng Trung cần dịch'), {
+      target: { value: '第一章\n她推开门走进院子。' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Bắt đầu dịch/u }));
+
+    await waitFor(() => expect(harness.startTranslation).toHaveBeenCalledOnce());
+    expect(harness.startTranslation.mock.calls[0]?.[0]).toMatchObject({
+      executionMode: 'api',
+      aiProvider: 'deepseek',
+      allowedAiProviders: ['deepseek'],
+    });
   });
 });

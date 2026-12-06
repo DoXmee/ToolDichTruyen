@@ -284,10 +284,14 @@ export interface TranslationRunnerDependencies {
   };
   geminiApi?: {
     ensureReady: () => Promise<void>;
+    startNewConversation?: () => Promise<void>;
+    cancelGeneration?: () => void | Promise<void>;
     sendAndWait: (message: string, options?: any) => Promise<string>;
   };
   deepseekApi?: {
     ensureReady: () => Promise<void>;
+    startNewConversation?: () => Promise<void>;
+    cancelGeneration?: () => void | Promise<void>;
     sendAndWait: (message: string, options?: any) => Promise<string>;
   };
   persistence: Pick<PersistenceService, "saveJob" | "loadJob"> &
@@ -1184,7 +1188,7 @@ export class TranslationJobRunner {
     job.updatedAt = nowIso();
     await this.checkpoint(job);
     this.abortControllers.get(job.id)?.abort(new DOMException("Đã tạm dừng tác vụ.", "AbortError"));
-    await this.dependencies.chatGpt.cancelGeneration().catch((error: unknown) => {
+    await Promise.resolve(this.getAiAdapter(job).cancelGeneration?.()).catch((error: unknown) => {
       this.logActivity(
         job,
         `Không xác nhận được nút dừng AI, nhưng tiến trình cục bộ vẫn đã bị ngắt: ${errorMessage(error)}`,
@@ -1420,7 +1424,7 @@ export class TranslationJobRunner {
     this.abortControllers.get(job.id)?.abort(new DOMException("Đã hủy tác vụ.", "AbortError"));
     let stopError: unknown;
     try {
-      await this.dependencies.chatGpt.cancelGeneration();
+      await Promise.resolve(this.getAiAdapter(job).cancelGeneration?.());
     } catch (error) {
       stopError = error;
     }
@@ -1783,8 +1787,27 @@ export class TranslationJobRunner {
       if (this.shouldStop(job, signal)) return;
       const providerLabel = aiProviderLabel(job.aiProvider);
       try {
+        if (job.executionMode === "api") {
+          const apiAdapter = this.getAiAdapter(job);
+          const apiLabel = job.aiProvider === "deepseek" ? "DeepSeek API" : "Gemini API";
+          this.logActivity(job, `Đang kiểm tra phiên ${apiLabel} trước khi dịch tiếp.`);
+          await apiAdapter.ensureReady();
+          if (this.shouldStop(job, signal)) return;
+          if (!job.conversationInitialized) {
+            this.logActivity(job, "Đang khởi tạo phiên dịch API mới cho đoạn kế tiếp.");
+            await apiAdapter.startNewConversation?.();
+            if (this.shouldStop(job, signal)) return;
+            job.conversationInitialized = true;
+            job.conversationHasBasePrompt = false;
+            job.conversationAccumulatedCharacters = 0;
+            job.conversationSegmentCount = 0;
+            await this.checkpoint(job);
+            this.logActivity(job, "Đã sẵn sàng phiên dịch API.", "success");
+          }
+          return;
+        }
         await this.dependencies.chatGpt.selectProvider?.(job.aiProvider);
-        if (job.browserRecyclePending && job.executionMode !== "api") {
+        if (job.browserRecyclePending) {
           job.browserRecyclePending = false;
           job.browserRecycleSegmentCount = 0;
           this.logActivity(job, `Đang khởi động lại sạch trình duyệt ${providerLabel} để giải phóng RAM tích lũy...`);
@@ -1812,6 +1835,7 @@ export class TranslationJobRunner {
         return;
       } catch (error) {
         if (this.shouldStop(job, signal) || isAbortError(error) || !segment) throw error;
+        if (job.executionMode === "api") throw error;
         segment.error = errorMessage(error);
         this.logActivity(
           job,
@@ -2096,7 +2120,7 @@ export class TranslationJobRunner {
         await this.checkpoint(job);
         if (this.shouldStop(job, signal)) return false;
         this.emit(job.id, "segment-status", { segment: publicSegment(segment) });
-        const response = await this.dependencies.chatGpt.sendAndWait(prompt, {
+        const response = await this.getAiAdapter(job).sendAndWait(prompt, {
           timeoutMs: responseTimeoutForProvider(job),
           signal,
           reasoning: false,
@@ -2807,7 +2831,7 @@ export class TranslationJobRunner {
             "info",
             segment,
           );
-          const response = await this.dependencies.chatGpt.sendAndWait(promptWithRecovery, {
+          const response = await this.getAiAdapter(job).sendAndWait(promptWithRecovery, {
             timeoutMs: Math.max(responseTimeoutForProvider(job), 300_000),
             signal,
             reasoning: isChatGptWebReasoning ? true : false,
@@ -2888,7 +2912,9 @@ export class TranslationJobRunner {
       segment.error ||= "Đã dùng hết số lần thử khi sửa chữ Hán cục bộ.";
       return "failed";
     } finally {
-      await this.dependencies.chatGpt.setReasoning?.(false).catch(() => undefined);
+      if (job.executionMode !== "api") {
+        await this.dependencies.chatGpt.setReasoning?.(false).catch(() => undefined);
+      }
     }
   }
 
@@ -3311,6 +3337,7 @@ export class TranslationJobRunner {
   ): Promise<boolean> {
     // Legacy/test adapters without a provider router cannot perform a real
     // hand-off; retain the original terminal behavior in that environment.
+    if (job.executionMode === "api") return false;
     if (!this.dependencies.chatGpt.selectProvider) return false;
     if (
       (signal && this.shouldStop(job, signal)) ||
@@ -3721,7 +3748,7 @@ export class TranslationJobRunner {
       );
 
       try {
-        const digestResponse = await this.dependencies.chatGpt.sendAndWait(prompt, {
+        const digestResponse = await this.getAiAdapter(job).sendAndWait(prompt, {
           timeoutMs: 300_000, // 5 phút thoải mái cho reasoning mode
           signal,
           reasoning: isChatGptWebReasoning ? true : false,
@@ -3796,7 +3823,7 @@ export class TranslationJobRunner {
                 `\`\`\``;
 
               try {
-                const retryResponse = await this.dependencies.chatGpt.sendAndWait(retryPrompt, {
+                const retryResponse = await this.getAiAdapter(job).sendAndWait(retryPrompt, {
                   timeoutMs: 120_000,
                   signal,
                   reasoning: isChatGptWebReasoning ? true : false,
@@ -4146,6 +4173,7 @@ export class TranslationJobRunner {
       updatedAt: job.updatedAt,
       status: job.status,
       aiProvider: job.aiProvider,
+      ...(job.executionMode ? { executionMode: job.executionMode } : {}),
       allowedAiProviders: [...normalizeAllowedAiProviders(job.allowedAiProviders, job.aiProvider)],
       ...(job.manualProviderRescue ? { manualRescueProvider: job.manualProviderRescue.provider } : {}),
       promptMode: job.promptMode,
@@ -4168,6 +4196,7 @@ export class TranslationJobRunner {
       updatedAt: job.updatedAt,
       status: job.status,
       aiProvider: job.aiProvider,
+      ...(job.executionMode ? { executionMode: job.executionMode } : {}),
       allowedAiProviders: [...normalizeAllowedAiProviders(job.allowedAiProviders, job.aiProvider)],
       ...(job.manualProviderRescue ? { manualRescueProvider: job.manualProviderRescue.provider } : {}),
       totalSegments: job.segments.length,
