@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -10,17 +11,26 @@ import {
   scanBookForEntities,
 } from '../../src/core/storyDigestScanner';
 
-describe('Story Digest Scanner LIVE Real Execution with ChatGPT Web', () => {
+const realJobPath = path.join(
+  process.env.APPDATA || '',
+  'tool-dich-truyen',
+  'jobs',
+  '9fc7daeb-455b-4ed1-8912-3c38914df286.json',
+);
+const realProfile = path.join(
+  process.env.APPDATA || '',
+  'tool-dich-truyen',
+  'chatgpt-browser-profile',
+);
+const live = process.env.RUN_CHATGPT_LIVE === '1' && existsSync(realJobPath) && existsSync(realProfile)
+  ? describe
+  : describe.skip;
+
+live('Story Digest Scanner LIVE Real Execution with ChatGPT Web', () => {
   it(
     'executes real live extraction of characters and relationships using real book data with ChatGPT Web',
     { timeout: 300_000 },
     async () => {
-      const realJobPath = path.join(
-        process.env.APPDATA || '',
-        'tool-dich-truyen',
-        'jobs',
-        '9fc7daeb-455b-4ed1-8912-3c38914df286.json',
-      );
       const rawJob = await readFile(realJobPath, 'utf8');
       const job = JSON.parse(rawJob);
 
@@ -53,11 +63,6 @@ describe('Story Digest Scanner LIVE Real Execution with ChatGPT Web', () => {
       console.log('Top characters included:', topProfiles.map((p) => `${p.chinese} (${p.vietnamese})`).join(', '));
 
       // 3. Setup disposable browser session
-      const realProfile = path.join(
-        process.env.APPDATA || '',
-        'tool-dich-truyen',
-        'chatgpt-browser-profile',
-      );
       const userData = await mkdtemp(path.join(tmpdir(), 'tool-dich-truyen-digest-live-'));
       const profile = path.join(userData, 'chatgpt-browser-profile');
       await cp(realProfile, profile, { recursive: true, force: true });

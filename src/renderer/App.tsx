@@ -317,13 +317,14 @@ function loadSplitConfig(value: unknown): SplitConfig {
 }
 
 function aiProviderLabel(provider: AiProvider): string {
+  if (provider === 'qwen') return 'Qwen AI';
   if (provider === 'kimi') return 'Kimi AI';
   if (provider === 'deepseek') return 'DeepSeek AI';
   if (provider === 'gemini') return 'Gemini AI';
   return 'ChatGPT';
 }
 
-const ALL_AI_PROVIDERS: AiProvider[] = ['chatgpt', 'kimi', 'deepseek', 'gemini'];
+const ALL_AI_PROVIDERS: AiProvider[] = ['chatgpt', 'qwen', 'deepseek', 'kimi', 'gemini'];
 
 function isAiProvider(value: unknown): value is AiProvider {
   return typeof value === 'string' && (ALL_AI_PROVIDERS as string[]).includes(value);
@@ -474,7 +475,7 @@ export default function App() {
   const [splitConfig, setSplitConfig] = useState<SplitConfig>(DEFAULT_SPLIT_CONFIG);
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
   const [aiProvider, setAiProvider] = useState<AiProvider>('chatgpt');
-  const [allowedAiProviders, setAllowedAiProviders] = useState<AiProvider[]>([...ALL_AI_PROVIDERS]);
+  const [allowedAiProviders, setAllowedAiProviders] = useState<AiProvider[]>(['chatgpt']);
   const [savedAccounts, setSavedAccounts] = useState<StoryAccountSummary[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | undefined>(undefined);
   const [isAccountsOpen, setIsAccountsOpen] = useState(false);
@@ -950,6 +951,7 @@ export default function App() {
     // blank out the selection the rest of the interface depends on.
     if (isAiProvider(job.aiProvider)) setAiProvider(job.aiProvider);
     if (job.allowedAiProviders?.length) setAllowedAiProviders([...job.allowedAiProviders]);
+    else if (job.status === 'paused') setAllowedAiProviders([...ALL_AI_PROVIDERS]);
     const nextActivityLog = job.activityLog ?? [];
     setActivityLog((current) => {
       if (current === nextActivityLog) return current;
@@ -1623,13 +1625,19 @@ export default function App() {
           updatedAt: pendingStartedAt,
         } satisfies RendererDraft);
       }
+      const effectiveAllowedAiProviders = allowedAiProviders.includes(aiProvider)
+        ? [...allowedAiProviders]
+        : [aiProvider];
+      if (!allowedAiProviders.includes(aiProvider)) {
+        setAllowedAiProviders(effectiveAllowedAiProviders);
+      }
       const result = await getStoryTool().startTranslation({
         batchChaptersCount,
         sourceChapters,
         source: sourceText,
         promptMode,
         ...(aiProvider === 'chatgpt' ? {} : { aiProvider }),
-        allowedAiProviders: [...allowedAiProviders],
+        allowedAiProviders: effectiveAllowedAiProviders,
         customPrompt: customPrompt.trim().length > 0 ? customPrompt.trim().slice(0, 8000) : undefined,
         ...(storyMemory ? { memory: storyMemory } : {}),
         // Link imports preserve an ordinary source chapter in one request;
@@ -1639,11 +1647,13 @@ export default function App() {
           maxCharsPerSegment: 12_000,
           responseTimeoutMs: aiProvider === 'deepseek'
             ? 1_200_000
-            : aiProvider === 'kimi'
-              ? 600_000
-              : aiProvider === 'gemini'
-                ? 1_200_000
-                : 480_000,
+            : aiProvider === 'qwen'
+              ? 720_000
+              : aiProvider === 'kimi'
+                ? 600_000
+                : aiProvider === 'gemini'
+                  ? 1_200_000
+                  : 480_000,
         },
         ...(automaticExportDirectory && nextExportRange
           ? {

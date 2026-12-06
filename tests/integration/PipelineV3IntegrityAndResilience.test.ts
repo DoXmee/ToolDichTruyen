@@ -450,4 +450,59 @@ describe('Pipeline V3 Integrity & Han Repair Queue Resilience', () => {
     expect(j?.status).toBe('completed');
     expect(j.segments[0].status).toBe('completed');
   });
+
+  it('never forces corrupted (wrong-novel) scout status to ok via length recovery and blocks translation when unrefetchable', async () => {
+    const values = new Map<string, any>();
+    let translateCalled = false;
+
+    const runner = new TranslationJobRunner({
+      chatGpt: {
+        async ensureReady() {},
+        async startNewConversation() {},
+        async cancelGeneration() {},
+        async sendAndWait(prompt: string) {
+          if (prompt.includes('[TDT_SCOUT]') || prompt.startsWith('[TDT_V3_ANALYSIS]')) {
+            return JSON.stringify({
+              integrity: { status: 'corrupted', reason: 'Lẫn sang truyện tu tiên khác không liên quan' },
+              garbage: [],
+              newCharacters: [],
+              relations: [],
+            });
+          }
+          translateCalled = true;
+          return '<BAN_DICH id="V3-CH1">\nSai\n</BAN_DICH>';
+        },
+      } as any,
+      persistence: {
+        async saveJob(j: any) { values.set(j.id, structuredClone(j)); },
+        async loadJob(id: string) { return values.get(id) || null; },
+      },
+    });
+
+    installTranslationPipelineV3(runner);
+
+    // Long chapter (>= 1000 chars) ending with proper period — previously length-override forced 'ok' wrongly
+    const longMixedChapter = `Chương 1: Chương lẫn truyện\n${'Đây là đoạn văn rất dài nhưng thuộc một bộ truyện khác hoàn toàn. '.repeat(18)}`;
+    const { jobId } = await runner.start({
+      source: longMixedChapter,
+      promptMode: 'period',
+      resolvedPrompt: 'Dịch thuần Việt.',
+      batchChaptersCount: 1,
+      settings: { maxRetries: 0 },
+    });
+
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const j = values.get(jobId);
+      if (j?.status === 'completed' || j?.status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const j = values.get(jobId);
+    await runner.shutdown();
+
+    expect(translateCalled).toBe(false);
+    expect(j?.status).toBe('failed');
+    expect(String(j?.error || '')).toMatch(/corrupted|toàn vẹn/i);
+  });
 });

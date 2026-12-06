@@ -3,8 +3,9 @@ import { Icon } from '../../components/Icon';
 
 const AI_PROVIDER_OPTIONS: Array<{ value: AiProvider; label: string; short: string }> = [
   { value: 'chatgpt', label: 'ChatGPT', short: 'ChatGPT' },
-  { value: 'kimi', label: 'Kimi AI', short: 'Kimi' },
+  { value: 'qwen', label: 'Qwen AI', short: 'Qwen' },
   { value: 'deepseek', label: 'DeepSeek AI', short: 'DeepSeek' },
+  { value: 'kimi', label: 'Kimi AI', short: 'Kimi' },
   { value: 'gemini', label: 'Gemini AI', short: 'Gemini' },
 ];
 

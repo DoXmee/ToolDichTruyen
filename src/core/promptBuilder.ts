@@ -198,4 +198,36 @@ export function buildLocalizedHanRepairPrompt(
   return `${promptPrefix}\n\n---\nSỬA CỤC BỘ ${targets.length} CÂU LỖI (LẦN ${attempt})${hanSample}${stillFaultyNotice}\n\nMỗi câu trong các thẻ CAU_CAN_SUA dưới đây có chữ Hán còn sót.\n- Dịch triệt để, thoát ý các chữ Hán còn sót sang từ ngữ tiếng Việt tự nhiên, phù hợp với ngữ cảnh câu chuyện (tuyệt đối KHÔNG giữ lại bất kỳ ký tự Hán nào, không phiên âm thô cứng nhắc, giữ nguyên các tên riêng và thuật ngữ đã dịch).\n- BẮT BUỘC SUY LUẬN: Nếu trong câu có bất kỳ chữ Hán nào còn sót, phải suy luận theo ngữ cảnh câu chuyện và dịch dứt điểm sang từ ngữ tiếng Việt tương đương, TUYỆT ĐỐI KHÔNG lặp lại bất kỳ ký tự Hán nào trong kết quả.\n- Sửa tất cả các câu, giữ nguyên ý nghĩa, giọng văn, tên riêng và dấu câu của từng câu.\n- Không viết lại bất kỳ nội dung nào ngoài các câu đã đưa.\n- Không thêm lời dẫn, giải thích, ghi chú, đánh số hoặc văn bản ngoài các thẻ trả lời.\n- Mỗi thẻ trả lời phải chứa đúng MỘT câu tiếng Việt đã sửa, không có chữ Hán.\n- Trả về đủ ${targets.length} thẻ CAU_DA_SUA, đúng mã id tương ứng, mỗi mã chỉ một lần, theo mẫu:\n${responseBlocks}\n\n${targetBlocks}\n\nChỉ trả về các thẻ CAU_DA_SUA đã sửa.`;
 }
 
+export interface LocalizedGenderRepairPromptInput {
+  basePrompt: string;
+  targets: readonly LocalizedHanRepairTarget[];
+  conflictsSummary: string;
+  sourceExcerpt: string;
+  attempt: number;
+}
+
+/**
+ * Builds a narrow verification/repair prompt when a translated sentence assigns a title
+ * conflicting with a character's locked gender (e.g. female teacher called "thầy Tào").
+ */
+export function buildLocalizedGenderRepairPrompt(
+  input: LocalizedGenderRepairPromptInput,
+): string {
+  const promptPrefix = requireText(input.basePrompt, 'basePrompt');
+  const targets = localizedRepairTargets({
+    basePrompt: input.basePrompt,
+    targets: input.targets,
+    attempt: input.attempt,
+  });
+  const attempt = Math.max(1, Math.trunc(input.attempt));
+  const targetBlocks = targets
+    .map((target) => `<CAU_CAN_SUA id="${target.targetId}">\n${target.sentence}\n</CAU_CAN_SUA>`)
+    .join('\n\n');
+  const responseBlocks = targets
+    .map((target) => `<CAU_DA_SUA id="${target.targetId}">câu tiếng Việt đã kiểm tra và sửa</CAU_DA_SUA>`)
+    .join('\n');
+
+  return `${promptPrefix}\n\n---\nKIỂM TRA ĐỐI CHIẾU & SỬA LỆCH GIỚI TÍNH / XƯNG HÔ (${targets.length} CÂU - LẦN ${attempt})\n\nHỒ SƠ NHÂN VẬT ĐÃ KHÓA TRONG ĐOẠN:\n${input.conflictsSummary}\n\nNGUYÊN VĂN TIẾNG TRUNG ĐỐI CHIẾU:\n${input.sourceExcerpt.slice(0, 3500)}\n\nYÊU CẦU:\n- Đối chiếu từng câu trong <CAU_CAN_SUA> với NGUYÊN VĂN và HỒ SƠ GIỚI TÍNH ĐÃ KHÓA.\n- Nếu câu đang gọi sai giới tính/danh xưng của nhân vật đã khóa (ví dụ nhân vật Nữ bị gọi là "thầy/ông/anh" hoặc Nam bị gọi sai là "cô/bà"), BẮT BUỘC sửa lại đúng danh xưng và đại từ tương ứng trong câu đó (ví dụ "thầy Tào" -> "cô Tào", "Thầy sẽ" -> "Cô sẽ").\n- Nếu đối chiếu nguyên văn cho thấy danh xưng đó nhắc tới một người khác hoàn toàn không phải nhân vật bị cảnh báo, giữ nguyên ý đúng theo nguyên văn.\n- Giữ nguyên cấu trúc câu, văn phong, tên riêng và dấu câu; không để sót chữ Hán.\n- Trả về đủ ${targets.length} thẻ <CAU_DA_SUA id="...">...</CAU_DA_SUA>, đúng mã id tương ứng, không thêm lời dẫn:\n${responseBlocks}\n\n${targetBlocks}`;
+}
+
 export const buildRepairPrompt = buildRetryPrompt;

@@ -83,7 +83,13 @@ function installStoryTool(options: {
       provider: aiProvider,
       status: 'login-required',
       message: `Hãy đăng nhập ${
-        aiProvider === 'kimi' ? 'Kimi AI' : aiProvider === 'deepseek' ? 'DeepSeek AI' : 'Gemini AI'
+        aiProvider === 'qwen'
+          ? 'Qwen AI'
+          : aiProvider === 'kimi'
+            ? 'Kimi AI'
+            : aiProvider === 'deepseek'
+              ? 'DeepSeek AI'
+              : 'Gemini AI'
       }.`,
     };
   });
@@ -329,14 +335,31 @@ describe('App renderer', () => {
     expect(harness.api.connectAi).not.toHaveBeenCalled();
   });
 
-  it('gửi Gemini và nhóm bốn chatbot khi bắt đầu dịch bằng Gemini', async () => {
+  it('mặc định chỉ tích ChatGPT, sắp xếp đúng 5 AI Web và chạy đúng nhóm đã chọn', async () => {
     const harness = installStoryTool({ connectionStatus: 'ready' });
     render(<App />);
 
+    const checkboxes = await screen.findAllByRole('checkbox');
+    const poolLabels = checkboxes
+      .map((el) => el.getAttribute('aria-label'))
+      .filter((label): label is string => ['ChatGPT', 'Qwen AI', 'DeepSeek AI', 'Kimi AI', 'Gemini AI'].includes(label ?? ''));
+    expect(poolLabels).toEqual(['ChatGPT', 'Qwen AI', 'DeepSeek AI', 'Kimi AI', 'Gemini AI']);
+
+    expect(screen.getByRole('checkbox', { name: 'ChatGPT' })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Qwen AI' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'DeepSeek AI' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Kimi AI' })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Gemini AI' })).not.toBeChecked();
+
     const source = '她推开门，看见庭院里的白梅。';
-    fireEvent.change(await screen.findByLabelText('Nội dung tiếng Trung cần dịch'), {
+    fireEvent.change(screen.getByLabelText('Nội dung tiếng Trung cần dịch'), {
       target: { value: source },
     });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Qwen AI' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'DeepSeek AI' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Kimi AI' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Gemini AI' }));
 
     const gemini = await screen.findByRole('radio', { name: 'Gemini AI' });
     await waitFor(() => expect(gemini).toBeEnabled());
@@ -348,9 +371,35 @@ describe('App renderer', () => {
     await waitFor(() => {
       expect(harness.startTranslation).toHaveBeenCalledWith(expect.objectContaining({
         aiProvider: 'gemini',
-        allowedAiProviders: ['chatgpt', 'kimi', 'deepseek', 'gemini'],
+        allowedAiProviders: ['chatgpt', 'qwen', 'deepseek', 'kimi', 'gemini'],
         source,
         settings: expect.objectContaining({ responseTimeoutMs: 1_200_000 }),
+      }));
+    });
+  });
+
+  it('gửi Qwen AI với timeout 720s khi chọn chạy trực tiếp bằng Qwen', async () => {
+    const harness = installStoryTool({ connectionStatus: 'ready' });
+    render(<App />);
+
+    const source = '她推开门，看见庭院里的白梅。';
+    fireEvent.change(await screen.findByLabelText('Nội dung tiếng Trung cần dịch'), {
+      target: { value: source },
+    });
+
+    const qwen = await screen.findByRole('radio', { name: 'Qwen AI' });
+    await waitFor(() => expect(qwen).toBeEnabled());
+    fireEvent.click(qwen);
+    await waitFor(() => expect(harness.api.setAiProvider).toHaveBeenLastCalledWith('qwen'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Bắt đầu dịch' }));
+
+    await waitFor(() => {
+      expect(harness.startTranslation).toHaveBeenCalledWith(expect.objectContaining({
+        aiProvider: 'qwen',
+        allowedAiProviders: ['qwen'],
+        source,
+        settings: expect.objectContaining({ responseTimeoutMs: 720_000 }),
       }));
     });
   });
@@ -461,10 +510,7 @@ describe('App renderer', () => {
     const harness = installStoryTool({ connectionStatus: 'ready' });
     render(<App />);
 
-    fireEvent.click(await screen.findByRole('checkbox', { name: 'Kimi AI' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: 'DeepSeek AI' }));
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Gemini AI' }));
-    fireEvent.change(screen.getByLabelText('Nội dung tiếng Trung cần dịch'), {
+    fireEvent.change(await screen.findByLabelText('Nội dung tiếng Trung cần dịch'), {
       target: { value: '第一章。' },
     });
     await connectViaAccountPanel();
@@ -628,7 +674,7 @@ describe('App renderer', () => {
 
     await waitFor(() => {
       expect(harness.startTranslation).toHaveBeenCalledWith(expect.objectContaining({
-        allowedAiProviders: ['chatgpt', 'kimi', 'deepseek', 'gemini'],
+        allowedAiProviders: ['chatgpt'],
         source,
         promptMode: 'period',
         settings: {

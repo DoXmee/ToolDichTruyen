@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   autoExtractStoryMemory,
+  buildStorySurnameMap,
   extractRelationships,
   extractSmartRelationships,
   extractVietnameseProperNouns,
   inferEntityMetadata,
   isLikelyCharacter,
+  normalizeEntityVietnameseName,
   verifyHanVietMatch,
 } from '../../src/core/storyMemoryExtractor';
 
@@ -408,5 +410,22 @@ describe('storyMemoryExtractor', () => {
     // Không được tạo entity '舒舒畢業' hay '舒舒跟'
     expect(extracted.entities.some(e => e.chinese === '舒舒畢業')).toBe(false);
     expect(extracted.entities.some(e => e.chinese === '舒舒跟')).toBe(false);
+  });
+
+  it('auto-flips reversed Chinese titles, locks canonical surnames (盧->Lô, 周->Chu), and flags ambiguous title order', () => {
+    const surnameMap = buildStorySurnameMap([
+      { chinese: '盧海波', vietnamese: 'Lô Hải Ba', category: 'character' },
+      { chinese: '周旭', vietnamese: 'Chu Húc', category: 'character' },
+    ]);
+
+    expect(normalizeEntityVietnameseName('江處長', 'Giang xử trưởng', { surnameMap }).vietnamese).toBe('Xử trưởng Giang');
+    expect(normalizeEntityVietnameseName('胡科長', 'Hồ khoa trưởng', { surnameMap }).vietnamese).toBe('Khoa trưởng Hồ');
+    expect(normalizeEntityVietnameseName('高局長', 'Cao cục trưởng', { surnameMap }).vietnamese).toBe('Cục trưởng Cao');
+    expect(normalizeEntityVietnameseName('盧副市長', 'Lư phó thị trưởng', { surnameMap }).vietnamese).toBe('Phó thị trưởng Lô');
+    expect(normalizeEntityVietnameseName('盧同志', 'Lư đồng chí', { surnameMap }).vietnamese).toBe('Đồng chí Lô');
+    expect(normalizeEntityVietnameseName('曹老師', 'Tào lão sư', { gender: 'female', surnameMap }).vietnamese).toBe('cô Tào');
+
+    const ambiguous = normalizeEntityVietnameseName('林總裁', 'Lâm tổng giám đốc', { surnameMap });
+    expect(ambiguous.ambiguousTitleOrder).toBe(true);
   });
 });

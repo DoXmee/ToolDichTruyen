@@ -9,6 +9,20 @@ export interface EntityAlias {
   zh: string;
   viDisplay?: string;
   ambiguousWith?: readonly string[];
+  validFrom?: number;
+  validTo?: number;
+  parentVi?: string;
+}
+
+export function isChapterInRange(
+  chapter: number | undefined,
+  validFrom?: number,
+  validTo?: number,
+): boolean {
+  if (chapter === undefined) return true;
+  if (validFrom !== undefined && chapter < validFrom) return false;
+  if (validTo !== undefined && chapter > validTo) return false;
+  return true;
 }
 
 export interface StoryBibleEntity {
@@ -183,11 +197,13 @@ export function resolveDirectionalAddress(
         };
       }
 
-      return {
-        self: address.self,
-        call: address.call,
-        isTense: false,
-      };
+      if (address.self || address.call) {
+        return {
+          self: address.self,
+          call: address.call,
+          isTense: false,
+        };
+      }
     }
   }
 

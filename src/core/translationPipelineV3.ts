@@ -27,14 +27,14 @@ import { parseChapterHeaderLine } from './titleParser.js';
 import { getProviderLimits } from './aiProviderLimits.js';
 
 export type IdentityKind = 'person' | 'animal';
-export interface NameForm { id: string; source: string; vi: string; kind: 'name' | 'short' | 'address' | 'nickname'; evidence?: Evidence[] }
-export interface Identity { id: string; source: string; vi: string; kind: IdentityKind; gender: string; role: string; forms: NameForm[] }
+export interface NameForm { id: string; source: string; vi: string; kind: 'name' | 'short' | 'address' | 'nickname'; validFrom?: number; validTo?: number; evidence?: Evidence[] }
+export interface Identity { id: string; source: string; vi: string; kind: IdentityKind; gender: string; role: string; firstChapter?: number; lastChapter?: number; forms: NameForm[] }
 export interface Evidence { paragraphId: string; quote: string }
 export interface Paragraph { id: string; chapterId: string; text: string }
 export interface ChapterInput { id: string; number: number; title: string; text: string; urls?: string[] }
 export interface LocationEntity { id: string; source: string; vi: string; type?: string }
 export interface Registry { characters: Identity[]; relations: RelationFact[]; locations?: LocationEntity[]; unresolved: unknown[] }
-export interface RelationFact { fromId: string; toId: string; fact: string; evidence: Evidence[]; samples: Array<{ speakerId: string; listenerId: string; self: string; call: string; scene: string }> }
+export interface RelationFact { fromId: string; toId: string; fact: string; validFrom?: number; validTo?: number; evidence: Evidence[]; samples: Array<{ speakerId: string; listenerId: string; self: string; call: string; scene: string }> }
 export interface SceneFact { paragraphId: string; speaker: string; listener: string; facts: string; suggestedAddress: string; evidence: Evidence[] }
 export interface AnalysisResult {
   integrity: Array<{ chapterId: string; status: 'ok' | 'refetch'; reason: string }>;
@@ -211,7 +211,7 @@ export function groupChapterChunks(source: string, count: number): Array<{ id: s
 
 export interface AdaptiveChapterGroupOptions {
   executionMode?: 'web' | 'api';
-  aiProvider?: 'chatgpt' | 'kimi' | 'deepseek' | 'gemini';
+  aiProvider?: 'chatgpt' | 'qwen' | 'kimi' | 'deepseek' | 'gemini';
   maxBatchChars?: number;
   maxChapters?: number;
   customPrompt?: string;

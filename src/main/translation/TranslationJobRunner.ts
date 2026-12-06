@@ -155,6 +155,7 @@ import {
   type ChatGptWebAdapter,
 } from "../chatgpt/ChatGptWebAdapter.js";
 import { GeminiQuotaExceededError } from "../chatgpt/geminiModel.js";
+import { QwenQuotaExceededError, QwenRateLimitError } from "../chatgpt/qwenModel.js";
 import { AiAccountRotatedError } from "../ai/AiProviderManager.js";
 import type { PersistenceService } from "../persistence/PersistenceService.js";
 import { repairLegacyXbanxiaCheckpointSegment } from "../storySources/text.js";
@@ -232,6 +233,7 @@ interface ManualProviderRescueState {
 
 type ProviderFailoverMode =
   | "primary-chatgpt"
+  | "qwen-primary"
   | "kimi-rescue"
   | "kimi-primary"
   | "chatgpt-final-rescue"
@@ -274,6 +276,11 @@ export interface TranslationRunnerDependencies {
     "ensureReady" | "startNewConversation" | "sendAndWait" | "cancelGeneration"
   > & Partial<Pick<ChatGptWebAdapter, "restartForRecovery" | "reloadForRecovery" | "setReasoning" | "close">> & {
     selectProvider?: (provider: AiProvider) => Promise<void>;
+    rotateAccountOnStalledSubmit?: (
+      reason: string,
+      options?: { allowCooldownWrapAround?: boolean },
+    ) => Promise<string | undefined>;
+    getProviderAccountCount?: () => Promise<number>;
   };
   geminiApi?: {
     ensureReady: () => Promise<void>;
@@ -306,6 +313,7 @@ const WEB_RESPONSE_TIMEOUT_MS = 480_000;
 // give active Kimi sends enough time to finish instead of discarding a healthy
 // response at the ChatGPT-oriented eight-minute boundary.
 const KIMI_RESPONSE_TIMEOUT_MS = 15 * 60_000;
+const QWEN_RESPONSE_TIMEOUT_MS = 12 * 60_000;
 const DEEPSEEK_RESPONSE_TIMEOUT_MS = 20 * 60_000;
 // Gemini answers long-form translations in one pass without the continuation
 // prompts Kimi needs, but its web app is still slower than ChatGPT at the same
@@ -373,12 +381,12 @@ export const CONVERSATION_ROTATION_SEGMENT_CEILING = 5;
 export const BROWSER_RECYCLE_SEGMENT_INTERVAL = 20;
 
 function normalizeAiProvider(provider: unknown): AiProvider {
-  return provider === "kimi" || provider === "deepseek" || provider === "gemini"
+  return provider === "qwen" || provider === "kimi" || provider === "deepseek" || provider === "gemini"
     ? provider
     : "chatgpt";
 }
 
-const ALL_AI_PROVIDERS: AiProvider[] = ["chatgpt", "kimi", "deepseek", "gemini"];
+const ALL_AI_PROVIDERS: AiProvider[] = ["chatgpt", "qwen", "deepseek", "kimi", "gemini"];
 
 function normalizeAllowedAiProviders(value: unknown, preferred?: AiProvider): AiProvider[] {
   const requested = Array.isArray(value)
@@ -389,6 +397,7 @@ function normalizeAllowedAiProviders(value: unknown, preferred?: AiProvider): Ai
 }
 
 function aiProviderLabel(provider: AiProvider): string {
+  if (provider === "qwen") return "Qwen AI";
   if (provider === "kimi") return "Kimi AI";
   if (provider === "deepseek") return "DeepSeek AI";
   if (provider === "gemini") return "Gemini AI";
@@ -397,8 +406,9 @@ function aiProviderLabel(provider: AiProvider): string {
 
 const PRIMARY_FAILOVER_MODES: Record<AiProvider, ProviderFailoverMode> = {
   chatgpt: "primary-chatgpt",
-  kimi: "kimi-primary",
+  qwen: "qwen-primary",
   deepseek: "deepseek-primary",
+  kimi: "kimi-primary",
   gemini: "gemini-primary",
 };
 
@@ -416,6 +426,7 @@ function normalizedProviderFailover(
 ): ProviderFailoverState {
   const validModes: ProviderFailoverMode[] = [
     "primary-chatgpt",
+    "qwen-primary",
     "kimi-rescue",
     "kimi-primary",
     "chatgpt-final-rescue",
@@ -751,7 +762,7 @@ function errorMessage(error: unknown): string {
   const messages: string[] = [];
   for (const item of errorChain(error)) {
     const message = singleErrorMessage(item);
-    if (message && !messages.includes(message)) messages.push(message);
+    if (message && !messages.some((existing) => existing.includes(message))) messages.push(message);
   }
   if (messages.length === 0) return "Không rõ lỗi";
 
@@ -825,7 +836,9 @@ function isChatGptSafetyRefusalError(provider: AiProvider, error: unknown): bool
  */
 function providerUsageExhaustedNotice(provider: AiProvider, error: unknown): string | undefined {
   for (const item of errorChain(error)) {
-    if (item instanceof GeminiQuotaExceededError) return item.notice;
+    if (item instanceof GeminiQuotaExceededError || item instanceof QwenQuotaExceededError) {
+      return item.notice;
+    }
   }
   if (
     provider === "kimi"
@@ -833,6 +846,26 @@ function providerUsageExhaustedNotice(provider: AiProvider, error: unknown): str
       .includes("kimi ai đã hết hạn mức sử dụng hiện tại")
   ) {
     return "Kimi AI đã hết hạn mức sử dụng hiện tại. Hãy thử lại sau khi Kimi cho phép.";
+  }
+  if (
+    provider === "qwen"
+    && errorMessage(error).toLocaleLowerCase("vi-VN")
+      .includes("qwen ai đã hết hạn mức sử dụng hiện tại")
+  ) {
+    return errorMessage(error);
+  }
+  return undefined;
+}
+
+function rateLimitBackoffMsForError(error: unknown, attempts: number): number | undefined {
+  for (const item of errorChain(error)) {
+    if (item instanceof QwenRateLimitError) {
+      return Math.min(30_000, Math.max(item.retryAfterMs, 10_000 * Math.max(1, attempts)));
+    }
+  }
+  const msg = errorMessage(error);
+  if (/(?:HTTP\s*429|tạm giới hạn tần suất|tạm giới hạn tốc độ|too many requests|too frequent)/iu.test(msg)) {
+    return Math.min(30_000, 10_000 * Math.max(1, attempts));
   }
   return undefined;
 }
@@ -883,6 +916,9 @@ function normalizedSettings(input: StartTranslationRequest["settings"]): Transla
 }
 
 function responseTimeoutForProvider(job: PersistedTranslationJob): number {
+  if (job.aiProvider === "qwen") {
+    return Math.max(job.settings.responseTimeoutMs, QWEN_RESPONSE_TIMEOUT_MS);
+  }
   if (job.aiProvider === "kimi") {
     return Math.max(job.settings.responseTimeoutMs, KIMI_RESPONSE_TIMEOUT_MS);
   }
@@ -2011,7 +2047,7 @@ export class TranslationJobRunner {
           genreProfile,
           sceneState: "normal",
           previousSegmentTailVi: continuityTailVi,
-          customPrompt: job.customPrompt || job.resolvedPrompt,
+          customPrompt: job.customPrompt?.trim() ? job.customPrompt : undefined,
           isContinuationTurn,
         });
 
@@ -2046,6 +2082,7 @@ export class TranslationJobRunner {
       let retryUnsafe = false;
       let freshChatRecoveryRequested = false;
       let adapterErrorOccurred = false;
+      let lastAttemptError: unknown;
       let pageRecoveryRequested = false;
       let conversationVerificationFailed = false;
       let safetyRefusalDetected = false;
@@ -2139,6 +2176,7 @@ export class TranslationJobRunner {
       } catch (error) {
         if (this.shouldStop(job, signal) || isAbortError(error)) return false;
         adapterErrorOccurred = true;
+        lastAttemptError = error;
         segment.error = errorMessage(error);
         exhaustedQuotaNotice = providerUsageExhaustedNotice(job.aiProvider, error);
         if (error instanceof AiAccountRotatedError) {
@@ -2383,11 +2421,13 @@ export class TranslationJobRunner {
         }
       }
 
+      const rateLimitCooldownMs = rateLimitBackoffMsForError(lastAttemptError, segment.attempts);
+
       // A genuine page/browser failure uses a deterministic ladder before we
       // give up the segment: reload the same verified page twice, then use the
       // last ordinary send in a newly opened tool browser/chat. Quality
-      // validation failures (Han, truncation, etc.) deliberately skip this.
-      if (adapterErrorOccurred || pageRecoveryRequested) {
+      // validation failures and pure RPM/429 rate-limit waits deliberately skip reloads.
+      if (!rateLimitCooldownMs && (adapterErrorOccurred || pageRecoveryRequested)) {
         if (
           pageReloadRecoveryAttempts < MAX_AUTOMATIC_PAGE_RELOAD_RECOVERY_ATTEMPTS &&
           this.dependencies.chatGpt.reloadForRecovery
@@ -2419,7 +2459,14 @@ export class TranslationJobRunner {
       }
 
       segment.status = "retrying";
-      this.logActivity(job, `Chờ ngắn trước khi thử lại đoạn ${segment.index + 1}.`, "warning", segment);
+      this.logActivity(
+        job,
+        rateLimitCooldownMs
+          ? `Chờ ${Math.round(rateLimitCooldownMs / 1000)}s hạ nhiệt theo chu kỳ chống giới hạn RPM trước khi thử lại đoạn ${segment.index + 1}.`
+          : `Chờ ngắn trước khi thử lại đoạn ${segment.index + 1}.`,
+        "warning",
+        segment,
+      );
       await this.checkpoint(job);
       if (this.shouldStop(job, signal)) return false;
       this.emit(job.id, "segment-retry", {
@@ -2427,7 +2474,7 @@ export class TranslationJobRunner {
         nextAttempt: segment.attempts + 1,
         maximumAttempts,
       });
-      await this.waitBeforeRetry(segment.attempts, signal);
+      await this.waitBeforeRetry(segment.attempts, signal, lastAttemptError);
     }
     return false;
   }
@@ -2752,7 +2799,8 @@ export class TranslationJobRunner {
           await this.checkpoint(job);
           if (this.shouldStop(job, signal)) return "stopped";
           this.emit(job.id, "segment-status", { segment: publicSegment(segment) });
-          const isChatGptWebReasoning = job.aiProvider === "chatgpt" && job.executionMode !== "api";
+          const isChatGptWebReasoning =
+            (job.aiProvider === "chatgpt" || job.aiProvider === "qwen") && job.executionMode !== "api";
           this.logActivity(
             job,
             `Đang gửi yêu cầu sửa chữ Hán còn sót (lượt ${localAttempts}/${maximumLocalAttempts}${isChatGptWebReasoning ? ", bật suy luận sâu" : ""})...`,
@@ -3114,12 +3162,14 @@ export class TranslationJobRunner {
       BROWSER_RECYCLE_SEGMENT_INTERVAL > 0 &&
       job.executionMode !== "api" &&
       (job.browserRecycleSegmentCount ?? 0) >= BROWSER_RECYCLE_SEGMENT_INTERVAL;
+    const isV3Web = job.executionMode !== "api" && Boolean((job as { pipelineV3?: unknown }).pipelineV3);
     if (
       hasMoreSegments &&
       job.aiProvider !== "gemini" &&
       (shouldRecycleBrowser ||
-        job.conversationAccumulatedCharacters >= CONVERSATION_ROTATION_CHARACTER_THRESHOLD ||
-        job.conversationSegmentCount >= CONVERSATION_ROTATION_SEGMENT_CEILING)
+        (!isV3Web &&
+          (job.conversationAccumulatedCharacters >= CONVERSATION_ROTATION_CHARACTER_THRESHOLD ||
+            job.conversationSegmentCount >= CONVERSATION_ROTATION_SEGMENT_CEILING)))
     ) {
       if (shouldRecycleBrowser) {
         job.browserRecyclePending = true;
@@ -3283,10 +3333,11 @@ export class TranslationJobRunner {
       : [];
     if (!attemptedProviders.includes(failedProvider)) attemptedProviders.push(failedProvider);
     const preferredTargets: Record<AiProvider, AiProvider[]> = {
-      chatgpt: ["kimi", "deepseek", "gemini"],
-      kimi: ["chatgpt", "deepseek", "gemini"],
-      deepseek: ["chatgpt", "kimi", "gemini"],
-      gemini: ["chatgpt", "kimi", "deepseek"],
+      chatgpt: ["qwen", "deepseek", "kimi", "gemini"],
+      qwen: ["deepseek", "kimi", "gemini", "chatgpt"],
+      deepseek: ["kimi", "gemini", "chatgpt", "qwen"],
+      kimi: ["gemini", "chatgpt", "qwen", "deepseek"],
+      gemini: ["chatgpt", "qwen", "deepseek", "kimi"],
     };
     const availableTargets = preferredTargets[failedProvider].filter(
       (provider) => allowedProviders.includes(provider) && !attemptedProviders.includes(provider),
@@ -3476,7 +3527,9 @@ export class TranslationJobRunner {
     return false;
   }
 
-  private async waitBeforeRetry(attempts: number, signal: AbortSignal): Promise<void> {
+  private async waitBeforeRetry(attempts: number, signal: AbortSignal, error?: unknown): Promise<void> {
+    const delayMs = rateLimitBackoffMsForError(error, attempts)
+      ?? Math.min(3_000, 500 * 2 ** (attempts - 1));
     await new Promise<void>((resolve, reject) => {
       const onAbort = (): void => {
         clearTimeout(timeout);
@@ -3485,7 +3538,7 @@ export class TranslationJobRunner {
       const timeout = setTimeout(() => {
         signal.removeEventListener("abort", onAbort);
         resolve();
-      }, Math.min(3_000, 500 * 2 ** (attempts - 1)));
+      }, delayMs);
       signal.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -3628,7 +3681,8 @@ export class TranslationJobRunner {
     const clusters = createCharacterClusters(charProfiles, 18);
     const totalClusters = Math.min(Math.max(clusters.length, 1), 3);
 
-    const isChatGptWebReasoning = job.aiProvider === "chatgpt" && job.executionMode !== "api";
+    const isChatGptWebReasoning =
+      (job.aiProvider === "chatgpt" || job.aiProvider === "qwen") && job.executionMode !== "api";
     const providerLabel = job.executionMode === "api"
       ? (job.aiProvider ? job.aiProvider.toUpperCase() + " API" : "Gemini API")
       : (job.aiProvider ? job.aiProvider.toUpperCase() : "AI");

@@ -4,7 +4,9 @@ import {
   createCharacterClusters,
   harvestCharacterContext,
   harvestLocationContext,
+  isAiChapterScoutRejectedCharacter,
   isNonEntityOrCommonWord,
+  isToolFilterCommonNounOrTitle,
   parseStoryDigestResponse,
   scanBookForEntities,
   scanBookForLocations,
@@ -390,5 +392,27 @@ describe('Story Digest Scanner Unit Tests', () => {
 
     const hk = parsed.locations.find((l) => l.chinese === '港区');
     expect(hk?.vietnamese).toBe('Hồng Kông');
+  });
+
+  it('strictly blocks titles/common nouns for tool filter while preserving AI-confirmed contextual nicknames', () => {
+    // Mechanical tool filter must reject titles & common nouns
+    expect(isToolFilterCommonNounOrTitle('郑经理', 'Trịnh kinh lý')).toBe(true);
+    expect(isToolFilterCommonNounOrTitle('周厂长', 'Chu xưởng trưởng')).toBe(true);
+    expect(isToolFilterCommonNounOrTitle('石头', 'Thạch Đầu')).toBe(true);
+    expect(isToolFilterCommonNounOrTitle('初夏', 'Sơ Hạ')).toBe(true);
+    expect(isToolFilterCommonNounOrTitle('空间', 'Không gian')).toBe(true);
+    expect(isToolFilterCommonNounOrTitle('同学', 'Đồng học')).toBe(true);
+    expect(isToolFilterCommonNounOrTitle('大爷', 'Đại gia')).toBe(true);
+    expect(isToolFilterCommonNounOrTitle('陆时淮', 'Lục Thời Hoài')).toBe(false);
+
+    // AI per-chapter scout guard keeps contextual nicknames/names confirmed by AI
+    expect(isAiChapterScoutRejectedCharacter('石頭', 'Thạch Đầu', 'Tiểu danh nam chính')).toBe(false);
+    expect(isAiChapterScoutRejectedCharacter('初夏', 'Sơ Hạ', 'Nữ phụ')).toBe(false);
+
+    // Yet still blocks invalid single-char tokens, residual Han, negative assertions, and family groups
+    expect(isAiChapterScoutRejectedCharacter('林', 'Lâm')).toBe(true);
+    expect(isAiChapterScoutRejectedCharacter('李明', 'Lý 明')).toBe(true);
+    expect(isAiChapterScoutRejectedCharacter('康家', 'nhà họ Khang')).toBe(true);
+    expect(isAiChapterScoutRejectedCharacter('某物', 'Mỗ Vật', 'Không phải tên riêng')).toBe(true);
   });
 });

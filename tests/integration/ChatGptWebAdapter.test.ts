@@ -6,10 +6,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserContext } from 'playwright-core'
 import {
   ChatGptAutomationShutdownError,
+  ChatGptConversationVerificationError,
   ChatGptFreshChatRecoveryError,
   ChatGptGenerationStopError,
+  ChatGptMessageTooLongError,
+  ChatGptUsageLimitError,
   ChatGptWebAdapter,
 } from '../../src/main/chatgpt/ChatGptWebAdapter'
+// @ts-expect-error jsdom has no declaration in the packaged dependency graph.
+import { JSDOM } from 'jsdom'
+import { CHATGPT_SELECTORS } from '../../src/main/chatgpt/selectors'
 import {
   FileConversationStateStore,
   VolatileConversationStateStore,
@@ -51,6 +57,7 @@ interface FakePageOptions {
   deleteMenuClickFailures?: number;
   deleteConfirmClickFailures?: number;
   deleteRedirects?: boolean;
+  keepStaleTurnsAfterDelete?: boolean;
   redirectConversationGotoToRoot?: boolean;
   rootGotoRedirectTo?: string;
   rootGotoCausesLogin?: boolean;
@@ -279,6 +286,10 @@ function createFakeBrowser(options: FakePageOptions = {}) {
         deleteDialogOpen = false
         if (options.deleteRedirects !== false) {
           currentUrl = options.deleteRedirectUrl ?? 'https://chatgpt.com/'
+          if (new URL(currentUrl).pathname === '/' && !options.keepStaleTurnsAfterDelete) {
+            userMessages.splice(0)
+            sendCount = 0
+          }
         }
       }
       if (isReasoning) {
@@ -1786,7 +1797,8 @@ describe('ChatGptWebAdapter', () => {
     expect(secondBrowser.deleteMenuClickCount).toBe(1)
     expect(secondBrowser.deleteActionClickCount).toBe(1)
     expect(secondBrowser.deleteConfirmClickCount).toBe(1)
-    expect(secondBrowser.gotoCount).toBe(2)
+    // Sau khi xóa chuyển về '/' sạch sẽ, không tải lại '/' lần thứ hai thừa thãi
+    expect(secondBrowser.gotoCount).toBe(1)
     expect(secondBrowser.currentUrl).toBe('https://chatgpt.com/')
     expect(JSON.parse(await readFile(statePath, 'utf8'))).toEqual({
       version: 3,
@@ -1818,9 +1830,8 @@ describe('ChatGptWebAdapter', () => {
 
     await expect(adapter.startNewConversation()).resolves.toBeUndefined()
 
-    // First attempt only touches the exact stored URL and fails before the
-    // menu click. The second attempt starts from that exact URL again.
-    expect(fake.gotoCount).toBe(3)
+    // Lần 1 bấm menu lỗi nên phải goto thử lại lần 2; khi xóa xong đã tự về '/' sạch nên bỏ qua goto '/' thừa
+    expect(fake.gotoCount).toBe(2)
     expect(fake.deleteMenuClickCount).toBe(1)
     expect(fake.deleteActionClickCount).toBe(1)
     expect(fake.deleteConfirmClickCount).toBe(1)
@@ -2561,6 +2572,911 @@ describe('ChatGptWebAdapter', () => {
     }, 50)
     await assertion
     expect(contextClosed).toBe(true)
+  })
+
+  it('thoát nhanh với lỗi HTTP 429 rõ ràng khi ChatGPT trả lỗi giới hạn ngay lúc tạo /c/{id}', async () => {
+    const store = new VolatileConversationStateStore()
+    const fake = createFakeBrowser({ composer: true, conversationUrlAfterSend: false })
+    const responseListeners: Array<(res: { status: () => number; url: () => string }) => void> = []
+    const origOn = fake.page.on
+    fake.page.on = (event: string, listener: (...args: any[]) => void) => {
+      if (event === 'response') {
+        responseListeners.push(listener)
+        return responseListeners.length
+      }
+      return origOn(event, listener)
+    }
+    ;(fake.page as { off?: (event: string, listener: unknown) => void }).off = (event, listener) => {
+      if (event !== 'response') return
+      const idx = responseListeners.indexOf(listener as never)
+      if (idx >= 0) responseListeners.splice(idx, 1)
+    }
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => fake.context,
+      conversationStateStore: store,
+      conversationUrlTimeoutMs: 15_000,
+    })
+    await adapter.openLogin()
+
+    const sendPromise = adapter.sendAndWait('Hãy dịch đoạn này.', { timeoutMs: 15_000 })
+    const assertion = expect(sendPromise).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(ChatGptConversationVerificationError)
+      const message = error instanceof Error ? error.message : String(error)
+      expect(message).toContain('HTTP 429')
+      expect(message).toContain('/backend-api/conversation')
+      return true
+    })
+
+    await vi.waitFor(() => expect(responseListeners.length > 0 && fake.sent).toBe(true))
+    for (const listener of [...responseListeners]) {
+      listener({ status: () => 429, url: () => 'https://chatgpt.com/backend-api/conversation' })
+    }
+    await assertion
+    await adapter.close()
+  })
+
+  it('chỉ thay thế SPA tab mỗi 3 lần xoay cuộc chat sau khi tái sử dụng nhiều lượt để giải phóng RAM mượt mà', async () => {
+    const statePath = await temporaryStatePath()
+    const store = new FileConversationStateStore(statePath)
+    let createdPages = 0
+    let closedPages = 0
+
+    const makePage = () => {
+      const browser = createFakeBrowser({
+        composer: true,
+        conversationUrlAfterSend: `https://chatgpt.com/c/tool-created-conv-${createdPages}`,
+        response: 'Bản dịch ổn định.',
+      })
+      const baseClose = async () => {
+        closedPages += 1
+      }
+      const p = Object.assign(browser.page, {
+        close: baseClose,
+        context: () => context,
+      })
+      return p
+    }
+
+    const pages: Array<ReturnType<typeof makePage>> = []
+    createdPages = 1
+    pages.push(makePage())
+
+    const context = {
+      route: async () => undefined,
+      pages: () => pages.filter((p) => !p.isClosed()),
+      newPage: async () => {
+        createdPages += 1
+        const next = makePage()
+        pages.push(next)
+        return next
+      },
+      on: () => undefined,
+      close: async () => undefined,
+    } as unknown as BrowserContext
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => context,
+      conversationStateStore: store,
+    })
+    await adapter.openLogin()
+
+    for (let turn = 1; turn <= 4; turn += 1) {
+      await adapter.startNewConversation()
+      await adapter.sendAndWait(`Prompt lượt ${turn}`, { timeoutMs: 10_000 })
+    }
+
+    // Lượt 1 chưa có previousConversation; lượt 2-3 giữ nguyên tab; đến lượt 4 (sau 3 chat đã đóng) mới thay tab mới 1 lần
+    expect(createdPages).toBe(2)
+    expect(closedPages).toBe(1)
+    await adapter.close()
+  })
+
+  it('đợi động nút Gửi aria-label="Gửi" xuất hiện sau khi điền văn bản ProseMirror và bỏ qua nút Chép lời', async () => {
+    const store = new VolatileConversationStateStore()
+    let filledText = ''
+    let sentPayload = ''
+    let sendMounted = false
+    let sendClicked = false
+    let dictateClicked = false
+    let sentAt = 0
+
+    const makeLocator = (selector: string) => {
+      const isComposer = selector.includes('ProseMirror') || selector.includes('contenteditable="true"')
+      const isDictateOnly = selector === 'form button[type="submit"]'
+      const isExactSend = selector === 'button[aria-label="Gửi"]'
+      const isStop = selector.includes('Dừng') || selector.includes('stop')
+      const isUser = selector.includes('user')
+      const isAssistant = selector.includes('assistant')
+
+      const countElements = () => {
+        if (isComposer) return 1
+        if (isDictateOnly) return sendMounted ? 2 : 1
+        if (isExactSend) return sendMounted ? 1 : 0
+        if (isStop) return sendClicked && Date.now() - sentAt < 80 ? 1 : 0
+        if (isUser) return sendClicked ? 1 : 0
+        if (isAssistant) return sendClicked && Date.now() - sentAt >= 80 ? 1 : 0
+        return 0
+      }
+
+      const nth = (index: number) => ({
+        isVisible: async () => index < countElements(),
+        isEnabled: async () => {
+          if (isDictateOnly) return true
+          if (isExactSend) return sendMounted
+          return index < countElements()
+        },
+        getAttribute: async (attr: string) => {
+          if (attr !== 'aria-label') return null
+          if (isDictateOnly) return index === 0 ? 'Chép lời' : 'Gửi'
+          if (isExactSend) return 'Gửi'
+          return null
+        },
+        click: async () => {
+          if (isDictateOnly && index === 0) {
+            dictateClicked = true
+            return
+          }
+          if ((isExactSend || (isDictateOnly && index === 1)) && sendMounted) {
+            sentPayload = filledText
+            sendClicked = true
+            filledText = ''
+            sentAt = Date.now()
+          }
+        },
+        fill: async (value: string) => {
+          filledText = value
+          setTimeout(() => {
+            sendMounted = true
+          }, 250)
+        },
+        press: async () => undefined,
+        innerText: async () => {
+          if (isComposer) return filledText
+          if (isUser) return sentPayload
+          if (isAssistant) return 'Bản dịch qua nút Gửi động thành công.'
+          return ''
+        },
+        locator: () => ({ count: async () => 0 }),
+        evaluate: async (_fn: unknown, arg?: { origin?: string; pathname?: string }) => {
+          if (!arg?.origin) throw new Error('use Playwright fill fallback in mock')
+          await nth(index).click()
+          return true
+        },
+      })
+
+      return {
+        count: async () => countElements(),
+        nth,
+        first: () => nth(0),
+        last: () => nth(Math.max(0, countElements() - 1)),
+      }
+    }
+
+    const page = {
+      url: () => (sendClicked ? 'https://chatgpt.com/c/69001122-3344-5566-7788-99aabbccddee' : 'https://chatgpt.com/'),
+      isClosed: () => false,
+      goto: async () => undefined,
+      bringToFront: async () => undefined,
+      waitForLoadState: async () => undefined,
+      waitForURL: async () => undefined,
+      locator: (selector: string) => makeLocator(selector),
+      evaluate: async () => null,
+      keyboard: { press: async () => undefined, insertText: async () => undefined },
+      on: () => undefined,
+      off: () => undefined,
+    }
+    const context = {
+      route: async () => undefined,
+      pages: () => [page],
+      newPage: async () => page,
+      on: () => undefined,
+      close: async () => undefined,
+    } as unknown as BrowserContext
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => context,
+      conversationStateStore: store,
+    })
+    await adapter.openLogin()
+
+    const reply = await adapter.sendAndWait('Hãy dịch đoạn văn bản dài này.', { timeoutMs: 10_000 })
+    expect(reply).toBe('Bản dịch qua nút Gửi động thành công.')
+    expect(sendClicked).toBe(true)
+    expect(dictateClicked).toBe(false)
+    await adapter.close()
+  })
+
+  it('phát hiện banner hết hạn mức ChatGPT trong DOM và ném ChatGptUsageLimitError trước khi điền ô nhập', async () => {
+    const store = new VolatileConversationStateStore()
+    let fillCalled = false
+
+    const item = {
+      isVisible: async () => true,
+      isEnabled: async () => true,
+      click: async () => undefined,
+      fill: async () => { fillCalled = true },
+      innerText: async () => '',
+      locator: () => ({ count: async () => 0 }),
+    }
+
+    const page = {
+      url: () => 'https://chatgpt.com/',
+      isClosed: () => false,
+      goto: async () => undefined,
+      bringToFront: async () => undefined,
+      waitForLoadState: async () => undefined,
+      locator: () => ({
+        count: async () => 1,
+        nth: () => item,
+        first: () => item,
+        last: () => item,
+      }),
+      evaluate: async (fn: () => unknown) => {
+        const src = fn.toString()
+        if (src.includes('usagePattern')) {
+          return "You've reached your Free plan limit for GPT-4o. Please try again later."
+        }
+        return null
+      },
+      keyboard: { press: async () => undefined, insertText: async () => undefined },
+      on: () => undefined,
+      off: () => undefined,
+    }
+    const context = {
+      route: async () => undefined,
+      pages: () => [page],
+      newPage: async () => page,
+      on: () => undefined,
+      close: async () => undefined,
+    } as unknown as BrowserContext
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => context,
+      conversationStateStore: store,
+    })
+    await adapter.openLogin()
+
+    await expect(adapter.sendAndWait('Kiểm tra quota.', { timeoutMs: 10_000 })).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(ChatGptUsageLimitError)
+      expect((error as Error).message).toContain('hết hạn mức sử dụng hiện tại')
+      return true
+    })
+    expect(fillCalled).toBe(false)
+    await adapter.close()
+  })
+
+  it('phát hiện HTTP 413 khi tạo chat mới và ném ChatGptMessageTooLongError thay vì bọc nhầm vào ChatGptConversationVerificationError', async () => {
+    const store = new VolatileConversationStateStore()
+    const fake = createFakeBrowser({ composer: true, conversationUrlAfterSend: false })
+    const responseListeners: Array<(res: { status: () => number; url: () => string }) => void> = []
+    const origOn = fake.page.on
+    fake.page.on = (event: string, listener: (...args: any[]) => void) => {
+      if (event === 'response') {
+        responseListeners.push(listener)
+        return responseListeners.length
+      }
+      return origOn(event, listener)
+    }
+    ;(fake.page as { off?: (event: string, listener: unknown) => void }).off = (event, listener) => {
+      if (event !== 'response') return
+      const idx = responseListeners.indexOf(listener as never)
+      if (idx >= 0) responseListeners.splice(idx, 1)
+    }
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => fake.context,
+      conversationStateStore: store,
+      conversationUrlTimeoutMs: 15_000,
+    })
+    await adapter.openLogin()
+
+    const sendPromise = adapter.sendAndWait('Prompt vượt ngưỡng 413.', { timeoutMs: 15_000 })
+    const assertion = expect(sendPromise).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(ChatGptMessageTooLongError)
+      expect(error).not.toBeInstanceOf(ChatGptConversationVerificationError)
+      expect((error as Error).message).toContain('HTTP 413')
+      return true
+    })
+
+    await vi.waitFor(() => expect(responseListeners.length > 0 && fake.sent).toBe(true))
+    for (const listener of [...responseListeners]) {
+      listener({ status: () => 413, url: () => 'https://chatgpt.com/backend-api/f/conversation' })
+    }
+    await assertion
+    await adapter.close()
+  })
+
+  it('thoát tức thì với ChatGptMessageTooLongError khi ChatGPT hiện banner "Tin nhắn bạn gửi quá dài, vui lòng chỉnh sửa và gửi lại."', async () => {
+    const store = new VolatileConversationStateStore()
+    const fake = createFakeBrowser({
+      composer: true,
+      conversationUrlAfterSend: 'https://chatgpt.com/c/69112233-4455-6677-8899-aabbccddeeff',
+      assistantAfterSend: false,
+    })
+    const evalPage = fake.page as unknown as { evaluate: (...args: any[]) => Promise<unknown> }
+    const origEval = evalPage.evaluate
+    evalPage.evaluate = async (fn: unknown, ...rest: unknown[]) => {
+      const src = typeof fn === 'function' ? fn.toString() : ''
+      if (src.includes('tooLongPattern') && fake.sent) {
+        return 'Tin nhắn bạn gửi quá dài, vui lòng chỉnh sửa và gửi lại.'
+      }
+      return origEval(fn, ...rest)
+    }
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => fake.context,
+      conversationStateStore: store,
+      conversationUrlTimeoutMs: 5_000,
+    })
+    await adapter.openLogin()
+
+    await expect(adapter.sendAndWait('Prompt quá dài để tạo thông báo web.', { timeoutMs: 120_000 })).rejects.toSatisfy(
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(ChatGptMessageTooLongError)
+        expect((error as Error).message).toContain('Tin nhắn bạn gửi quá dài')
+        return true
+      },
+    )
+    await adapter.close()
+  })
+
+  it('bỏ qua nút Gửi khi aria-disabled="true" dù isEnabled() trả về true và chỉ click sau khi aria-disabled được gỡ', async () => {
+    const store = new VolatileConversationStateStore()
+    let filledText = ''
+    let sentPayload = ''
+    let ariaDisabled = true
+    let clickedWhileAriaDisabled = false
+    let sendClicked = false
+    let sentAt = 0
+
+    const makeLocator = (selector: string) => {
+      const isComposer = selector.includes('ProseMirror') || selector.includes('contenteditable="true"')
+      const isExactSend = selector === 'button[aria-label="Gửi"]'
+      const isStop = selector.includes('Dừng') || selector.includes('stop')
+      const isUser = selector.includes('data-user-message-bubble') || selector.includes('message-author-role="user"')
+      const isAssistant = selector.includes('assistant')
+
+      const countElements = () => {
+        if (isComposer) return 1
+        if (isExactSend) return 1
+        if (isStop) return sendClicked && Date.now() - sentAt < 80 ? 1 : 0
+        if (isUser) return sendClicked ? 1 : 0
+        if (isAssistant) return sendClicked && Date.now() - sentAt >= 80 ? 1 : 0
+        return 0
+      }
+
+      const nth = (index: number) => ({
+        isVisible: async () => index < countElements(),
+        isEnabled: async () => index < countElements(),
+        getAttribute: async (attr: string) => {
+          if (!isExactSend) return null
+          if (attr === 'aria-label') return 'Gửi'
+          if (attr === 'aria-disabled') return ariaDisabled ? 'true' : null
+          return null
+        },
+        click: async () => {
+          if (!isExactSend) return
+          if (ariaDisabled) {
+            clickedWhileAriaDisabled = true
+            return
+          }
+          sentPayload = filledText
+          sendClicked = true
+          filledText = ''
+          sentAt = Date.now()
+        },
+        fill: async (value: string) => {
+          filledText = value
+          setTimeout(() => {
+            ariaDisabled = false
+          }, 220)
+        },
+        press: async () => undefined,
+        innerText: async () => {
+          if (isComposer) return filledText
+          if (isUser) return sentPayload
+          if (isAssistant) return 'Đã gửi đúng lúc sau khi hết aria-disabled.'
+          return ''
+        },
+        locator: () => ({ count: async () => 0 }),
+        evaluate: async (_fn: unknown, arg?: { origin?: string; pathname?: string }) => {
+          if (!arg?.origin) throw new Error('use Playwright fill fallback in mock')
+          if (isExactSend && ariaDisabled) {
+            throw new Error('button is still aria-disabled="true"')
+          }
+          await nth(index).click()
+          return true
+        },
+      })
+
+      return {
+        count: async () => countElements(),
+        nth,
+        first: () => nth(0),
+        last: () => nth(Math.max(0, countElements() - 1)),
+      }
+    }
+
+    const page = {
+      url: () => (sendClicked ? 'https://chatgpt.com/c/69112233-4455-6677-8899-112233445566' : 'https://chatgpt.com/'),
+      isClosed: () => false,
+      goto: async () => undefined,
+      bringToFront: async () => undefined,
+      waitForLoadState: async () => undefined,
+      waitForURL: async () => undefined,
+      locator: (selector: string) => makeLocator(selector),
+      evaluate: async () => null,
+      keyboard: { press: async () => undefined, insertText: async () => undefined },
+      on: () => undefined,
+      off: () => undefined,
+    }
+    const context = {
+      route: async () => undefined,
+      pages: () => [page],
+      newPage: async () => page,
+      on: () => undefined,
+      close: async () => undefined,
+    } as unknown as BrowserContext
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => context,
+      conversationStateStore: store,
+    })
+    await adapter.openLogin()
+
+    const reply = await adapter.sendAndWait('Kiểm tra aria-disabled trên nút Gửi.', { timeoutMs: 10_000 })
+    expect(clickedWhileAriaDisabled).toBe(false)
+    expect(sendClicked).toBe(true)
+    expect(reply).toBe('Đã gửi đúng lúc sau khi hết aria-disabled.')
+    await adapter.close()
+  })
+
+  it('xác minh chat mới qua DOM 2026 [data-user-message-bubble="true"] khi thiếu [data-message-author-role="user"]', async () => {
+    const store = new VolatileConversationStateStore()
+    let filledText = ''
+    let sentPayload = ''
+    let sendClicked = false
+    let sentAt = 0
+
+    const makeLocator = (selector: string) => {
+      const isComposer = selector.includes('ProseMirror') || selector.includes('contenteditable="true"')
+      const isExactSend = selector === 'button[aria-label="Gửi"]'
+      const isStop = selector.includes('Dừng') || selector.includes('stop')
+      const is2026UserBubble = selector === '[data-user-message-bubble="true"]'
+      const isAssistant = selector.includes('assistant')
+
+      const countElements = () => {
+        if (isComposer) return 1
+        if (isExactSend) return 1
+        if (isStop) return sendClicked && Date.now() - sentAt < 60 ? 1 : 0
+        if (is2026UserBubble) return sendClicked ? 1 : 0
+        if (isAssistant) return sendClicked && Date.now() - sentAt >= 60 ? 1 : 0
+        return 0
+      }
+
+      const nth = (index: number) => ({
+        isVisible: async () => index < countElements(),
+        isEnabled: async () => index < countElements(),
+        getAttribute: async (attr: string) => (isExactSend && attr === 'aria-label' ? 'Gửi' : null),
+        click: async () => {
+          if (!isExactSend) return
+          sentPayload = filledText
+          sendClicked = true
+          filledText = ''
+          sentAt = Date.now()
+        },
+        fill: async (value: string) => {
+          filledText = value
+        },
+        press: async () => undefined,
+        innerText: async () => {
+          if (isComposer) return filledText
+          if (is2026UserBubble) return sentPayload
+          if (isAssistant) return 'Xác minh DOM 2026 thành công.'
+          return ''
+        },
+        locator: () => ({ count: async () => 0 }),
+        evaluate: async (_fn: unknown, arg?: { origin?: string; pathname?: string }) => {
+          if (!arg?.origin) throw new Error('use Playwright fill fallback in mock')
+          await nth(index).click()
+          return true
+        },
+      })
+
+      return {
+        count: async () => countElements(),
+        nth,
+        first: () => nth(0),
+        last: () => nth(Math.max(0, countElements() - 1)),
+      }
+    }
+
+    const page = {
+      url: () => (sendClicked ? 'https://chatgpt.com/c/6b0ea35a-9999-4444-8888-1234567890ab' : 'https://chatgpt.com/'),
+      isClosed: () => false,
+      goto: async () => undefined,
+      bringToFront: async () => undefined,
+      waitForLoadState: async () => undefined,
+      waitForURL: async () => undefined,
+      locator: (selector: string) => makeLocator(selector),
+      evaluate: async () => null,
+      keyboard: { press: async () => undefined, insertText: async () => undefined },
+      on: () => undefined,
+      off: () => undefined,
+    }
+    const context = {
+      route: async () => undefined,
+      pages: () => [page],
+      newPage: async () => page,
+      on: () => undefined,
+      close: async () => undefined,
+    } as unknown as BrowserContext
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => context,
+      conversationStateStore: store,
+    })
+    await adapter.openLogin()
+
+    const reply = await adapter.sendAndWait('Prompt kiểm tra selector DOM 2026.', { timeoutMs: 10_000 })
+    expect(reply).toBe('Xác minh DOM 2026 thành công.')
+    expect((await store.load())?.url).toBe('https://chatgpt.com/c/6b0ea35a-9999-4444-8888-1234567890ab')
+    await adapter.close()
+  })
+
+  it('từ chối gửi khi ô nhập vẫn còn bản nháp zombie chứa TDTOWN_ trùng lặp không thể xóa', async () => {
+    const store = new VolatileConversationStateStore()
+    const ZOMBIE_DRAFT = `TDTOWN_095c1111222233334444555566667777 ${'X'.repeat(175_000)}`
+    let composerText = ZOMBIE_DRAFT
+    let sendClicked = false
+
+    const makeLocator = (selector: string) => {
+      const isComposer = selector.includes('ProseMirror') || selector.includes('contenteditable="true"')
+      const isExactSend = selector === 'button[aria-label="Gửi"]'
+      const countElements = () => (isComposer || isExactSend ? 1 : 0)
+
+      const nth = (index: number) => ({
+        isVisible: async () => index < countElements(),
+        isEnabled: async () => index < countElements(),
+        getAttribute: async (attr: string) => (isExactSend && attr === 'aria-label' ? 'Gửi' : null),
+        click: async () => {
+          if (isExactSend) sendClicked = true
+        },
+        fill: async (value: string) => {
+          // Mô phỏng bản nháp zombie dính cứng trong ProseMirror khiến prompt mới bị nối sau marker cũ
+          composerText = `${ZOMBIE_DRAFT}\n${value}`
+        },
+        press: async () => undefined,
+        innerText: async () => (isComposer ? composerText : ''),
+        locator: () => ({ count: async () => 0 }),
+        evaluate: async (_fn: unknown, arg?: { origin?: string; pathname?: string }) => {
+          if (!arg?.origin) throw new Error('zombie draft resists DOM clear')
+          await nth(index).click()
+          return true
+        },
+      })
+
+      return {
+        count: async () => countElements(),
+        nth,
+        first: () => nth(0),
+        last: () => nth(Math.max(0, countElements() - 1)),
+      }
+    }
+
+    const page = {
+      url: () => 'https://chatgpt.com/',
+      isClosed: () => false,
+      goto: async () => undefined,
+      bringToFront: async () => undefined,
+      waitForLoadState: async () => undefined,
+      waitForURL: async () => undefined,
+      locator: (selector: string) => makeLocator(selector),
+      evaluate: async () => null,
+      keyboard: { press: async () => undefined, insertText: async () => undefined },
+      on: () => undefined,
+      off: () => undefined,
+    }
+    const context = {
+      route: async () => undefined,
+      pages: () => [page],
+      newPage: async () => page,
+      on: () => undefined,
+      close: async () => undefined,
+    } as unknown as BrowserContext
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => context,
+      conversationStateStore: store,
+    })
+    await adapter.openLogin()
+
+    await expect(adapter.sendAndWait('Prompt mới cần bảo vệ khỏi draft zombie.', { timeoutMs: 10_000 })).rejects.toThrow()
+    expect(sendClicked).toBe(false)
+    await adapter.close()
+  })
+
+  it('xóa ngay tại chỗ không tải lại URL hay reload "/" thừa khi đã đứng sẵn đúng chat tool, nhưng vẫn fallback goto nếu DOM còn turn cũ', async () => {
+    const store = new VolatileConversationStateStore()
+    const toolUrl = 'https://chatgpt.com/c/tool-inline-delete-fast-0001'
+    const cleanFake = createFakeBrowser({
+      composer: true,
+      response: 'Bản dịch sạch.',
+      conversationUrlAfterSend: toolUrl,
+    })
+    const adapterClean = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => cleanFake.context,
+      conversationStateStore: store,
+    })
+    await adapterClean.openLogin()
+    await adapterClean.sendAndWait('Đoạn 1', { timeoutMs: 10_000 })
+    await adapterClean.startNewConversation()
+    expect(cleanFake.deletedUrls).toEqual([toolUrl])
+    expect(cleanFake.gotoCount).toBe(0)
+    await adapterClean.close()
+
+    const staleStore = new VolatileConversationStateStore()
+    const staleFake = createFakeBrowser({
+      composer: true,
+      response: 'Bản dịch sạch.',
+      conversationUrlAfterSend: toolUrl,
+      keepStaleTurnsAfterDelete: true,
+    })
+    const adapterStale = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => staleFake.context,
+      conversationStateStore: staleStore,
+    })
+    await adapterStale.openLogin()
+    await adapterStale.sendAndWait('Đoạn 1', { timeoutMs: 10_000 })
+    await adapterStale.startNewConversation()
+    expect(staleFake.deletedUrls).toEqual([toolUrl])
+    expect(staleFake.gotoCount).toBe(1)
+    await adapterStale.close()
+  })
+
+  it('mọi selector currentConversationMenu của ChatGPT đều giới hạn trong vùng chính, không bao giờ dính nút sidebar', async () => {
+    const { CHATGPT_SELECTORS } = await import('../../src/main/chatgpt/selectors.js')
+    for (const selector of CHATGPT_SELECTORS.currentConversationMenu) {
+      expect(
+        selector.startsWith('main ')
+        || selector.startsWith('[role="main"] ')
+        || selector.includes('thread-header-right-actions'),
+      ).toBe(true)
+    }
+    expect(CHATGPT_SELECTORS.currentConversationMenu).toContain(
+      'main button[aria-label*="Hành động trong trò chuyện" i]',
+    )
+  })
+
+  it('tự động bấm nút "Hiện trong ô văn bản" khi ChatGPT thu gọn văn bản dán dài thành thẻ đính kèm', async () => {
+    const store = new VolatileConversationStateStore()
+    let chipVisible = true
+    let composerText = ''
+    let sentPayload = ''
+    let sendClicked = false
+    let expandedClicked = false
+
+    const makeLocator = (selector: string): any => {
+      const isComposer = selector.includes('ProseMirror') || selector.includes('contenteditable="true"')
+      const isExpandChip = selector.includes('Hiện trong ô văn bản')
+      const isSend = selector === 'button[aria-label="Gửi"]'
+      const isStop = selector.includes('Dừng') || selector.includes('stop')
+      const isUser = selector.includes('user')
+      const isAssistant = selector.includes('assistant')
+
+      const countElements = () => {
+        if (isComposer) return 1
+        if (isExpandChip) return chipVisible ? 1 : 0
+        if (isSend) return !chipVisible && composerText.length > 0 ? 1 : 0
+        if (isStop) return 0
+        if (isUser) return sendClicked ? 1 : 0
+        if (isAssistant) return sendClicked ? 1 : 0
+        return 0
+      }
+
+      const nth = (index: number): any => ({
+        isVisible: async () => index < countElements(),
+        isEnabled: async () => index < countElements(),
+        getAttribute: async (attr: string) => (isSend && attr === 'aria-label' ? 'Gửi' : null),
+        innerText: async () => {
+          if (isComposer) return composerText
+          if (isUser) return sentPayload
+          if (isAssistant) return 'Đã nhận đầy đủ sau khi mở rộng.'
+          return ''
+        },
+        textContent: async () => (isUser ? sentPayload : isAssistant ? 'Đã nhận đầy đủ sau khi mở rộng.' : ''),
+        fill: async (val: string) => {
+          // Simulate ChatGPT collapsing filled long prompt into an attachment chip until expanded
+          chipVisible = true
+          composerText = ''
+          sentPayload = val
+        },
+        click: async () => {
+          if (isExpandChip) {
+            expandedClicked = true
+            chipVisible = false
+            composerText = sentPayload
+            return
+          }
+          if (isSend) {
+            sendClicked = true
+            composerText = ''
+          }
+        },
+        evaluate: async (fn: any, payload?: any) => {
+          if (isComposer && payload?.text) return false
+          if (isSend && payload?.origin) {
+            sendClicked = true
+            composerText = ''
+            return
+          }
+          return undefined
+        },
+        press: async () => undefined,
+        locator: (sub: string) => makeLocator(sub),
+      })
+
+      return {
+        count: async () => countElements(),
+        nth,
+        first: () => nth(0),
+        last: () => nth(Math.max(0, countElements() - 1)),
+      }
+    }
+
+    const page = {
+      url: () => (sendClicked ? 'https://chatgpt.com/c/expanded-chip-chat-0001' : 'https://chatgpt.com/'),
+      isClosed: () => false,
+      goto: async () => undefined,
+      bringToFront: async () => undefined,
+      waitForLoadState: async () => undefined,
+      waitForURL: async () => undefined,
+      locator: (selector: string) => makeLocator(selector),
+      evaluate: async (fn: unknown) => {
+        const source = typeof fn === 'function' ? fn.toString() : ''
+        if (source.includes('userAndEditorSelectors') || source.includes('text-red-500')) return null
+        return composerText
+      },
+      keyboard: { press: async () => undefined, insertText: async () => undefined },
+      on: () => undefined,
+      off: () => undefined,
+    }
+    const context = {
+      route: async () => undefined,
+      pages: () => [page],
+      newPage: async () => page,
+      on: () => undefined,
+      close: async () => undefined,
+    } as unknown as BrowserContext
+
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      browserFactory: async () => context,
+      conversationStateStore: store,
+    })
+    await adapter.openLogin()
+
+    const longPrompt = 'Nội dung dịch mẫu có dấu tiếng Việt.\n'.repeat(300)
+    const reply = await adapter.sendAndWait(longPrompt, { timeoutMs: 10_000 })
+    expect(longPrompt.length).toBeGreaterThan(8_000)
+    expect(expandedClicked).toBe(true)
+    expect(sendClicked).toBe(true)
+    expect(sentPayload).toContain('TDTOWN_')
+    expect(reply).toBe('Đã nhận đầy đủ sau khi mở rộng.')
+    await adapter.close()
+  })
+
+  it('pruneHistoricalTurnDom rút gọn DOM ChatGPT mới (user-bubble & assistant-message), giữ marker Turn 0 và nguyên vẹn lượt cuối', async () => {
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      conversationStateStore: new VolatileConversationStateStore(),
+    })
+
+    const turn0Marker = 'TDTOWN_0123456789abcdef0123456789abcdef'
+    const longFiller = 'Nội dung rất dài của truyện để vượt ngưỡng hai trăm ký tự khi rút gọn DOM. '.repeat(6)
+    const dom = new JSDOM(`
+      <main>
+        <div data-talvt-turn-state="complete">
+          <div data-user-message-bubble="true">[Metadata: ${turn0Marker}] ${longFiller}</div>
+          <div data-markdown-text-style="assistant-message">Phản hồi AI lượt 0 ${longFiller}</div>
+        </div>
+        <div data-talvt-turn-state="complete">
+          <div data-user-message-bubble="true">Prompt lượt 1 ${longFiller}</div>
+          <div data-markdown-text-style="assistant-message">Phản hồi AI lượt 1 ${longFiller}</div>
+        </div>
+        <div data-talvt-turn-state="complete">
+          <div data-user-message-bubble="true">Prompt lượt cuối mới nhất ${longFiller}</div>
+          <div data-markdown-text-style="assistant-message">Phản hồi AI lượt cuối mới nhất ${longFiller}</div>
+        </div>
+      </main>
+    `)
+
+    const prevDocument = globalThis.document
+    globalThis.document = dom.window.document as unknown as Document
+    try {
+      const fakePage = {
+        isClosed: () => false,
+        evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) => fn(arg),
+      } as any
+
+      await adapter.pruneHistoricalTurnDom(fakePage)
+
+      const userBubbles = [...dom.window.document.querySelectorAll('[data-user-message-bubble="true"]')]
+      const assistantMsgs = [...dom.window.document.querySelectorAll('[data-markdown-text-style="assistant-message"]')]
+
+      expect(userBubbles).toHaveLength(3)
+      expect(assistantMsgs).toHaveLength(3)
+
+      // Turn 0 user rút gọn gọn nhẹ nhưng vẫn giữ đúng mã sở hữu TDTOWN_...
+      expect(userBubbles[0]!.textContent).toContain('Đã thu gọn để tối ưu RAM')
+      expect(userBubbles[0]!.textContent).toContain(turn0Marker)
+      expect(userBubbles[0]!.textContent!.length).toBeLessThan(150)
+
+      // Turn 1 rút gọn cả prompt lẫn phản hồi AI
+      expect(userBubbles[1]!.textContent).toContain('Đã thu gọn để tối ưu RAM')
+      expect(assistantMsgs[0]!.textContent).toContain('Đã thu gọn để tối ưu RAM')
+      expect(assistantMsgs[1]!.textContent).toContain('Đã thu gọn để tối ưu RAM')
+
+      // Turn cuối cùng (Turn 2) tuyệt đối không bị rút gọn
+      expect(userBubbles[2]!.textContent).toContain('Prompt lượt cuối mới nhất')
+      expect(assistantMsgs[2]!.textContent).toContain('Phản hồi AI lượt cuối mới nhất')
+    } finally {
+      globalThis.document = prevDocument
+    }
+  })
+
+  it('pruneHistoricalTurnDom không đếm trùng thẻ <article> bọc ngoài để làm hỏng lượt AI cuối cùng', async () => {
+    const adapter = new ChatGptWebAdapter({
+      profileDirectory: 'fake-profile',
+      conversationStateStore: new VolatileConversationStateStore(),
+    })
+
+    const longBody = 'Đoạn văn dài hơn hai trăm ký tự trong giao diện legacy có thẻ article bọc ngoài. '.repeat(5)
+    const dom = new JSDOM(`
+      <main>
+        <article data-testid="conversation-turn-2">
+          <div data-message-author-role="assistant"><div class="markdown">Bản dịch lượt cũ ${longBody}</div></div>
+        </article>
+        <article data-testid="conversation-turn-4">
+          <div data-message-author-role="assistant"><div class="markdown">Bản dịch lượt cuối đang xem ${longBody}</div></div>
+        </article>
+      </main>
+    `)
+
+    const prevDocument = globalThis.document
+    globalThis.document = dom.window.document as unknown as Document
+    try {
+      const fakePage = {
+        isClosed: () => false,
+        evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) => fn(arg),
+      } as any
+
+      await adapter.pruneHistoricalTurnDom(fakePage)
+
+      const markdowns = [...dom.window.document.querySelectorAll('.markdown')]
+      expect(markdowns[0]!.textContent).toContain('Đã thu gọn để tối ưu RAM')
+      expect(markdowns[1]!.textContent).toContain('Bản dịch lượt cuối đang xem')
+    } finally {
+      globalThis.document = prevDocument
+    }
+  })
+
+  it('bộ selector xóa chat bao phủ đúng nút "Xoá" trong menu và "Xoá cuộc trò chuyện" trong hộp thoại xác nhận', () => {
+    expect(CHATGPT_SELECTORS.deleteCurrentConversation).toContain('[role="menu"] [role="menuitem"]:has-text("Xoá")')
+    expect(CHATGPT_SELECTORS.confirmDeleteConversation).toContain('[role="dialog"] button:has-text("Xoá cuộc trò chuyện")')
+    expect(CHATGPT_SELECTORS.confirmDeleteConversation).toContain('[role="dialog"] button:has-text("Delete conversation")')
   })
 })
 

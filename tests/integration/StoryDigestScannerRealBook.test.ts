@@ -9,15 +9,16 @@ import {
   scanBookForEntities,
 } from '../../src/core/storyDigestScanner';
 
-describe('Story Digest Scanner REAL BOOK Integration Test (261 Chapters)', () => {
-  it('scans all 261 chapters of the real novel and extracts complete character profiles & kinship evidence', () => {
-    const jobPath = path.join(
-      process.env.APPDATA || '',
-      'tool-dich-truyen',
-      'jobs',
-      '9fc7daeb-455b-4ed1-8912-3c38914df286.json',
-    );
+const jobPath = path.join(
+  process.env.APPDATA || '',
+  'tool-dich-truyen',
+  'jobs',
+  '9fc7daeb-455b-4ed1-8912-3c38914df286.json',
+);
+const realBook = fs.existsSync(jobPath) ? describe : describe.skip;
 
+realBook('Story Digest Scanner REAL BOOK Integration Test (261 Chapters)', () => {
+  it('scans all 261 chapters of the real novel and extracts complete character profiles & kinship evidence', () => {
     expect(fs.existsSync(jobPath)).toBe(true);
     const raw = fs.readFileSync(jobPath, 'utf8');
     const job = JSON.parse(raw);

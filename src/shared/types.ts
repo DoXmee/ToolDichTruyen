@@ -230,7 +230,7 @@ export interface TranslationAutoExportBinding {
 }
 
 /** AI web service selected for a translation job. */
-export type AiProvider = 'chatgpt' | 'kimi' | 'deepseek' | 'gemini';
+export type AiProvider = 'chatgpt' | 'qwen' | 'deepseek' | 'kimi' | 'gemini';
 
 export interface TranslationJob {
   id: string;

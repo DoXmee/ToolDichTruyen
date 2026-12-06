@@ -105,7 +105,7 @@ export async function detectOfflineLoginIdentity(
       await copyFile(cookiesPath, tmpCookies);
       const db = new DatabaseSync(tmpCookies, { open: true, readOnly: true });
       const cookieRows = db.prepare(
-        "SELECT host_key, name FROM cookies WHERE host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%' OR host_key LIKE '%google%' OR host_key LIKE '%deepseek%' OR host_key LIKE '%kimi%' OR host_key LIKE '%moonshot%'",
+        "SELECT host_key, name FROM cookies WHERE host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%' OR host_key LIKE '%google%' OR host_key LIKE '%deepseek%' OR host_key LIKE '%kimi%' OR host_key LIKE '%moonshot%' OR host_key LIKE '%qwen%'",
       ).all() as Array<{ host_key?: string; name?: string }>;
 
       const hasCookieForHost = (hostSubstr: string, validNames: string[]): boolean => {
@@ -152,6 +152,20 @@ export async function detectOfflineLoginIdentity(
         }
       } else if (provider === "gemini") {
         if (hasCookieForHost("google.com", ["SID", "__Secure-1PSID", "SSID", "__Secure-3PSID"])) {
+          result.hasEvidence = true;
+        }
+      } else if (provider === "qwen") {
+        if (
+          hasCookieForHost("qwen.ai", [
+            "token",
+            "access_token",
+            "refresh_token",
+            "auth_token",
+            "session",
+            "ticket",
+            "login_aliyunid_ticket",
+          ])
+        ) {
           result.hasEvidence = true;
         }
       }

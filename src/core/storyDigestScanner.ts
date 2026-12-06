@@ -99,12 +99,36 @@ const INVALID_NAME_ENDINGS = new Set([
 ]);
 
 const TITLE_SUFFIXES = [
-  '組長', '组长', '院長', '院长', '團長', '团长', '主任', '隊長', '队长',
-  '書記', '书记', '經理', '经理', '幹事', '干事', '同誌', '同志', '領導', '领导',
+  '組長', '组长', '院長', '院长', '團長', '团长', '主任', '副主任', '隊長', '队长', '副隊長', '副队长',
+  '書記', '书记', '副書記', '副书记', '經理', '经理', '幹事', '干事', '同誌', '同志', '領導', '领导',
   '老師', '老师', '師傅', '师傅', '大夫', '營長', '营长', '連長', '连长', '排長', '排长',
   '指導', '指导', '阿姨', '伯伯', '副營', '副营', '副團', '副团', '副連', '副连', '副排',
-  '副局', '副處', '副处', '副隊', '副队', '科長', '科长', '處長', '处长', '局長', '局长',
+  '副局', '副處', '副处', '副隊', '副队', '科長', '科长', '副科長', '副科长',
+  '處長', '处长', '副處長', '副处长', '局長', '局长', '副局長', '副局长',
+  '市長', '市长', '副市長', '副市长',
+  '廠長', '厂长', '副廠長', '副厂长', '教授', '醫生', '医生', '護士', '护士',
+  '司機', '司机', '秘書', '秘书', '會計', '会计', '校長', '校长', '保姆',
+  '大爺', '大爷', '大娘', '爺爺', '爷爷', '奶奶', '姥爺', '姥爷', '姥姥',
+  '嬸嬸', '婶婶', '嬸子', '婶子', '嫂子', '叔叔', '姑姑', '舅舅',
 ];
+
+const FACILITY_OR_COMMON_OBJECT_SUFFIXES = [
+  '公司', '工廠', '工厂', '工場', '工场', '倉庫', '仓库', '水庫', '水库',
+  '車隊', '车队', '郊區', '郊区', '車廂', '车厢', '車間', '车间', '分隊', '分队',
+];
+
+const TOOL_COMMON_NOUN_FILTER_SET = new Set([
+  '石头', '石頭', '初夏', '空间', '空間', '同学', '同學', '大爷', '大爺',
+  '小伙子', '胡同', '小院', '老大', '老二', '老三', '老四',
+  '老师', '老師', '教授', '先生', '小姐', '夫人', '太太', '同志',
+  '主任', '副主任', '经理', '經理', '厂长', '廠長', '副厂长', '副廠長',
+  '处长', '處長', '科长', '科長', '局长', '局長', '市长', '市長', '副市长', '副市長',
+  '书记', '書記', '干事', '幹事', '秘书', '秘書', '队长', '隊長',
+  '运输公司', '運輸公司', '机械厂', '機械廠', '纺织厂', '紡織廠',
+  '仓库', '倉庫', '水库', '水庫', '车队', '車隊', '郊区', '郊區', '车厢', '車廂',
+  '大娘', '阿姨', '婶子', '嬸子', '嫂子', '爷爷', '爺爺',
+  '奶奶', '姥爷', '姥爺', '姥姥', '妈妈', '媽媽', '爸爸', '儿子', '兒子', '女儿', '女兒',
+]);
 
 const TITLE_CHARACTERS = new Set([
   '組', '组', '主', '院', '團', '团', '時', '时', '家', '長', '长', '員', '员',
@@ -216,6 +240,7 @@ export function scanBookForEntities(
             /^[\u4e00-\u9fa5]+$/.test(candidate) &&
             !CHINESE_COMMON_WORD_BLACKLIST.has(candidate) &&
             !COMMON_NOUN_BLACKLIST.has(candidate) &&
+            !TOOL_COMMON_NOUN_FILTER_SET.has(candidate) &&
             !URBAN_ARCHITECTURAL_LOCATIONS.has(candidate) &&
             !DIRECTIONS_AND_REGIONS.has(candidate)
           ) {
@@ -676,6 +701,75 @@ export function isNonEntityOrCommonWord(
     return true;
   }
 
+  return false;
+}
+
+/**
+ * Strict filter dedicated to mechanical tool scanning, bootstrap fallback, and initial pre-translation cleanup.
+ * Blocks bare common nouns and "[Surname][Title/Kinship]" compounds (e.g. 郑经理, 周厂长, 石头, 初夏)
+ * so the tool never locks titles or everyday nouns on its own.
+ */
+export function isToolFilterCommonNounOrTitle(
+  chinese: string,
+  vietnamese?: string,
+  role?: string,
+  notes?: string,
+): boolean {
+  if (isNonEntityOrCommonWord(chinese, vietnamese, role, notes)) return true;
+
+  const zh = chinese.trim();
+  if (TOOL_COMMON_NOUN_FILTER_SET.has(zh)) return true;
+  if (TITLE_SUFFIXES.some((suffix) => zh.endsWith(suffix))) return true;
+  if (FACILITY_OR_COMMON_OBJECT_SUFFIXES.some((suffix) => zh.endsWith(suffix))) return true;
+  if (zh.length === 2 && TITLE_CHARACTERS.has(zh[1]!)) return true;
+
+  const vn = (vietnamese || '').trim().toLocaleLowerCase('vi-VN');
+  if (
+    vn &&
+    /\b(?:kinh lý|xưởng trưởng|giám đốc|chủ nhiệm|phó chủ nhiệm|bí thư|giáo thụ|lão sư|tẩu tử|đại nương|đại gia|a di|thẩm tử|thúc thúc|khoa trưởng|xử trưởng|xứ trưởng|cục trưởng|thị trưởng|phó thị trưởng|đội trưởng|cán sự|thư ký)\b/u.test(
+      vn,
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Lightweight guard for characters explicitly recognized by AI per-chapter scout after reading chapter context.
+ * Preserves contextual nicknames/names returned by AI (e.g. "Thạch Đầu", "Sơ Hạ") while still blocking
+ * single chars, residual Han text in `vi`, explicit negative AI assertions, pure pronouns/adverbs, and common facilities.
+ */
+export function isAiChapterScoutRejectedCharacter(
+  chinese: string,
+  vietnamese?: string,
+  role?: string,
+  notes?: string,
+): boolean {
+  const zh = (chinese || '').trim();
+  if (!zh || zh.length <= 1) return true;
+  if (vietnamese && /[\u4e00-\u9fa5]/u.test(vietnamese)) return true;
+  if (zh.length === 2 && CHINESE_SURNAMES.has(zh[0]!) && (zh[1] === '家' || zh[1] === '氏')) {
+    return true;
+  }
+  if (/^(?:運輸公司|运输公司|機械廠|机械厂|紡織廠|纺织厂|布廠|布厂|倉庫|仓库|水庫|水库|車隊|车队|郊區|郊区|車廂|车厢)$/u.test(zh)) {
+    return true;
+  }
+  const textToCheck = `${role || ''} ${notes || ''}`;
+  if (
+    /không phải (?:tên riêng|địa danh|nhân vật|thế lực|người thật)|danh từ (?:chung|chỉ)|từ ngữ thông thường|phó từ|đại từ|liên từ|cụm từ|không được đưa vào phả hệ/i.test(
+      textToCheck,
+    )
+  ) {
+    return true;
+  }
+  if (CHINESE_COMMON_WORD_BLACKLIST.has(zh) || INVALID_NAME_ENDINGS.has(zh[zh.length - 1]!) || ['和', '跟', '同', '與', '与', '及'].includes(zh[0]!)) {
+    return true;
+  }
+  if (DIRECTIONS_AND_REGIONS.has(zh) || URBAN_ARCHITECTURAL_LOCATIONS.has(zh)) {
+    return true;
+  }
   return false;
 }
 

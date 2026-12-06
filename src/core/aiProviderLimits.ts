@@ -10,7 +10,7 @@
  */
 
 export interface ProviderLimitConfig {
-  aiProvider: 'chatgpt' | 'kimi' | 'deepseek' | 'gemini';
+  aiProvider: 'chatgpt' | 'qwen' | 'kimi' | 'deepseek' | 'gemini';
   executionMode: 'web' | 'api';
   /** Dung lượng tối đa người dùng được nhập vào ô Prompt tùy chỉnh (ký tự) */
   maxCustomPromptChars: number;
@@ -39,6 +39,17 @@ export const AI_PROVIDER_LIMITS: Record<string, ProviderLimitConfig> = {
     maxClusterScoutChars: 4000,
     maxOutputTokens: 4096,
     minBatchCharsFloor: 1200,
+  },
+  'web:qwen': {
+    aiProvider: 'qwen',
+    executionMode: 'web',
+    maxCustomPromptChars: 3500,
+    estimatedBasePromptChars: 4800,
+    safeTotalMessageChars: 16000, // Qwen Web DOM nhận mượt 30k+; giữ 16k để bảo toàn ⟦...⟧ & giảm sót Hán
+    defaultMaxBatchChars: 2600, // Mức tối ưu thực nghiệm (~44s Fast, hạn chế sót chữ Hán như lô 6k+)
+    maxClusterScoutChars: 6000,
+    maxOutputTokens: 16384, // Đã kiểm chứng thực tế xuất tới 26.273 ký tự (5.643 từ) không bị cắt cụt
+    minBatchCharsFloor: 1400,
   },
   'web:kimi': {
     aiProvider: 'kimi',

@@ -52,7 +52,7 @@ type Handler = (event: IpcMainInvokeEvent, payload?: unknown) => unknown | Promi
  * the main process means selecting, starting, resuming and retrying all accept
  * exactly the providers the adapter manager can serve, and nothing else.
  */
-const ALL_AI_PROVIDERS: readonly AiProvider[] = ["chatgpt", "kimi", "deepseek", "gemini"];
+const ALL_AI_PROVIDERS: readonly AiProvider[] = ["chatgpt", "qwen", "deepseek", "kimi", "gemini"];
 
 function isAiProvider(value: unknown): value is AiProvider {
   return typeof value === "string" && (ALL_AI_PROVIDERS as readonly string[]).includes(value);
@@ -281,7 +281,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     const allowedAiProviders = Array.isArray(rawAllowedAiProviders)
       ? ALL_AI_PROVIDERS.filter((provider) =>
           rawAllowedAiProviders.includes(provider))
-      : [...ALL_AI_PROVIDERS];
+      : [aiProvider];
     if (!allowedAiProviders.length) {
       throw new TypeError("Phải chọn ít nhất một AI cho tiến trình.");
     }

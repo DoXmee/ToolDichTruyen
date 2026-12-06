@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   batchRenameInTranslation,
+  deriveAutoShortNameAlias,
   enforceLockedEntities,
   inspectNameLocks,
   lockNamesInSource,
@@ -228,6 +229,52 @@ describe('nameLocker module', () => {
       const fixed = enforceLockedEntities(translation, lockedEntities);
 
       expect(fixed).toBe('Đoàn đại biểu đến Kinh Đô rồi quay về Lan Thành tham dự triển lãm.');
+    });
+
+    it('fixes 2-word capitalized swap (Hạ Lâm -> Lâm Hạ) and bracketed 2-word surname drift unless colliding with another valid character', () => {
+      const lockedEntities = [
+        { chinese: '林夏', vietnamese: 'Lâm Hạ', category: 'character' },
+      ];
+      const textWithSwap = 'Nghe vậy, Hạ Lâm khẽ gật đầu rồi nhìn ⟦Trần Hạ⟧ mỉm cười.';
+      expect(enforceLockedEntities(textWithSwap, lockedEntities, [{ vi: 'Lâm Hạ' }])).toBe(
+        'Nghe vậy, Lâm Hạ khẽ gật đầu rồi nhìn ⟦Lâm Hạ⟧ mỉm cười.',
+      );
+
+      // Must NOT overwrite when "Hạ Lâm" is explicitly another valid character in the story
+      expect(
+        enforceLockedEntities('Hạ Lâm và ⟦Lâm Hạ⟧ nói chuyện.', lockedEntities, [
+          { vi: 'Lâm Hạ' },
+          { vi: 'Hạ Lâm' },
+        ]),
+      ).toBe('Hạ Lâm và ⟦Lâm Hạ⟧ nói chuyện.');
+    });
+    it('normalizes lookalike characters (淩->凌), blocks common facilities, and fixes mid-sentence casing & leftover reversed titles', () => {
+      const lockRes = lockNamesInSource('淩天則去了運輸公司和倉庫。', [
+        { chinese: '凌天则', vietnamese: 'Lăng Thiên Tắc', category: 'character' },
+        { chinese: '運輸公司', vietnamese: 'Công ty Vận tải', category: 'location' },
+        { chinese: '倉庫', vietnamese: 'Kho hàng', category: 'location' },
+      ]);
+      expect(lockRes.lockedSourceText).toBe('⟦Lăng Thiên Tắc⟧去了運輸公司和倉庫。');
+
+      const unlocked = unlockNamesInTranslation(
+        'Lúc này, Hồ khoa trưởng và Cô Sở đi vào Nhà máy gần Kho hàng ở Ngoại Ô Kinh Thành. Phó chủ nhiệm Thẩm nhìn Giang xử trưởng.',
+      );
+      expect(unlocked).toBe(
+        'Lúc này, khoa trưởng Hồ và cô Sở đi vào nhà máy gần kho hàng ở ngoại ô Kinh Thành. Phó chủ nhiệm Thẩm nhìn xử trưởng Giang.',
+      );
+    });
+  });
+
+  describe('deriveAutoShortNameAlias', () => {
+    it('derives 2-char short name alias for 3-char personal names and skips common nouns/titles', () => {
+      expect(deriveAutoShortNameAlias('陆时淮', 'Lục Thời Hoài')).toEqual({
+        shortZh: '时淮',
+        shortVi: 'Thời Hoài',
+      });
+      expect(deriveAutoShortNameAlias('林同学', 'Lâm Đồng Học')).toBeNull();
+      expect(deriveAutoShortNameAlias('小石头', 'Tiểu Thạch Đầu')).toBeNull();
+      expect(deriveAutoShortNameAlias('李初夏', 'Lý Sơ Hạ')).toBeNull();
+      expect(deriveAutoShortNameAlias('顾经理', 'Cố Kinh Lý')).toBeNull();
     });
   });
 });

@@ -4,7 +4,9 @@ import type { AiProvider } from "../../shared/types.js";
 import type { AccountRegistry, StoredAccount } from "../accounts/AccountRegistry.js";
 import { detectOfflineLoginIdentity } from "../accounts/offlineProbe.js";
 import { GeminiQuotaExceededError, parseQuotaResetAt } from "../chatgpt/geminiModel.js";
+import { QwenQuotaExceededError } from "../chatgpt/qwenModel.js";
 import {
+  ChatGptUsageLimitError,
   ChatGptWebAdapter,
   type ChatGptCloseOptions,
   type ChatGptStatusSnapshot,
@@ -18,6 +20,7 @@ export interface AiProviderStatusSnapshot extends ChatGptStatusSnapshot {
 export interface AiProviderManagerOptions {
   initialProvider: AiProvider;
   chatgpt: ChatGptWebAdapter;
+  qwen?: ChatGptWebAdapter;
   kimi: ChatGptWebAdapter;
   deepseek: ChatGptWebAdapter;
   gemini: ChatGptWebAdapter;
@@ -48,7 +51,13 @@ export class AiAccountRotatedError extends Error {
 
 function usageLimitNotice(error: unknown): string | undefined {
   for (let current: unknown = error, hops = 0; current instanceof Error && hops < 5; current = current.cause, hops += 1) {
-    if (current instanceof GeminiQuotaExceededError) return current.notice;
+    if (
+      current instanceof GeminiQuotaExceededError ||
+      current instanceof QwenQuotaExceededError ||
+      current instanceof ChatGptUsageLimitError
+    ) {
+      return current.notice;
+    }
     if (/hết hạn mức sử dụng hiện tại/iu.test(current.message)) return current.message;
   }
   return undefined;
@@ -63,7 +72,7 @@ function quotaBlocked(account: StoredAccount, now = Date.now()): boolean {
 }
 
 function normalizeProvider(provider: AiProvider): AiProvider {
-  if (provider !== "chatgpt" && provider !== "kimi" && provider !== "deepseek" && provider !== "gemini") {
+  if (provider !== "chatgpt" && provider !== "qwen" && provider !== "kimi" && provider !== "deepseek" && provider !== "gemini") {
     throw new TypeError("Nhà cung cấp AI không hợp lệ.");
   }
   return provider;
@@ -74,6 +83,7 @@ function isInternalAccountLabel(label: string | undefined): boolean {
 }
 
 function providerDefaultAccountLabel(provider: AiProvider): string {
+  if (provider === "qwen") return "Qwen AI";
   if (provider === "kimi") return "Kimi AI";
   if (provider === "deepseek") return "DeepSeek AI";
   if (provider === "gemini") return "Tài khoản Google";
@@ -82,16 +92,19 @@ function providerDefaultAccountLabel(provider: AiProvider): string {
 
 function providerMessage(provider: AiProvider, message?: string): string | undefined {
   if (!message || provider === "chatgpt") return message;
-  const label = provider === "kimi" ? "Kimi AI" : provider === "deepseek" ? "DeepSeek AI" : "Gemini AI";
+  const label = providerLabel(provider);
   return message.replaceAll("ChatGPT Web", label).replaceAll("ChatGPT", label);
 }
 
 function providerLabel(provider: AiProvider): string {
+  if (provider === "qwen") return "Qwen AI";
   if (provider === "kimi") return "Kimi AI";
   if (provider === "deepseek") return "DeepSeek AI";
   if (provider === "gemini") return "Gemini AI";
   return "ChatGPT";
 }
+
+const MANAGER_PROVIDERS: readonly AiProvider[] = ["chatgpt", "qwen", "deepseek", "kimi", "gemini"];
 
 /**
  * Owns completely separate persistent browser profiles and exposes the
@@ -101,27 +114,31 @@ function providerLabel(provider: AiProvider): string {
  */
 export class AiProviderManager {
   private readonly emitter = new EventEmitter();
-  private readonly adapters: Record<AiProvider, ChatGptWebAdapter>;
+  private readonly adapters: Partial<Record<AiProvider, ChatGptWebAdapter>>;
   private readonly accountIds: Partial<Record<AiProvider, string>> = {};
   private provider: AiProvider;
 
   public constructor(private readonly options: AiProviderManagerOptions) {
-    this.provider = normalizeProvider(options.initialProvider);
     this.adapters = {
       chatgpt: options.chatgpt,
+      ...(options.qwen ? { qwen: options.qwen } : {}),
       kimi: options.kimi,
       deepseek: options.deepseek,
       gemini: options.gemini,
     };
-    for (const provider of ["chatgpt", "kimi", "deepseek", "gemini"] as const) {
-      this.adapters[provider].onStatus((snapshot) => {
+    const requestedInitial = normalizeProvider(options.initialProvider);
+    this.provider = this.adapters[requestedInitial] ? requestedInitial : "chatgpt";
+    for (const provider of MANAGER_PROVIDERS) {
+      const adapter = this.adapters[provider];
+      if (!adapter) continue;
+      adapter.onStatus((snapshot) => {
         if (provider !== this.provider) return;
         this.emitter.emit("status", this.decorate(provider, snapshot));
       });
       // A manual login finishes when its plain browser window is closed. That is
       // the first moment the profile can be read, so the account is recorded
       // without asking the user for another click.
-      this.adapters[provider].setManualLoginClosedHandler(async () => {
+      adapter.setManualLoginClosedHandler(async () => {
         await this.handleManualLoginWindowClosed(provider);
       });
     }
@@ -155,6 +172,7 @@ export class AiProviderManager {
       return await this.ensureActiveAccount(provider);
     }
     const adapter = this.adapters[provider];
+    if (!adapter) return undefined;
     const defaultProfile = adapter.currentProfileDirectory();
     const defaultOffline = await detectOfflineLoginIdentity(defaultProfile, provider).catch(() => undefined);
     if (defaultOffline?.hasEvidence) {
@@ -185,7 +203,8 @@ export class AiProviderManager {
               });
               await registry.markVerified(account.id);
               this.accountIds[provider] = account.id;
-              await this.adapters[provider].useProfileDirectory(fullDir);
+              const adapterForProfile = this.adapters[provider];
+              if (adapterForProfile) await adapterForProfile.useProfileDirectory(fullDir);
               return account;
             }
           }
@@ -245,6 +264,7 @@ export class AiProviderManager {
 
 
       const adapter = this.adapters[provider];
+      if (!adapter) return undefined;
       if (adapter.isManualLoginRunning?.()) {
         return target;
       }
@@ -271,13 +291,15 @@ export class AiProviderManager {
     if (!registry) return undefined;
     let account = (await registry.list()).find((candidate) => candidate.id === accountId);
     if (!account) return undefined;
-    if (account.provider === "gemini" && account.authuser === undefined && account.email) {
+    if (account.provider === "gemini" && account.authuser === undefined && account.email && this.adapters.gemini) {
       const authuser = await this.adapters.gemini.resolveAuthuserForEmail(account.email);
       if (authuser !== undefined) {
         account = (await registry.update(account.id, { authuser })) ?? { ...account, authuser };
       }
     }
-    await this.adapters[account.provider].useProfileDirectory(account.profileDirectory, {
+    const targetAdapter = this.adapters[account.provider];
+    if (!targetAdapter) return undefined;
+    await targetAdapter.useProfileDirectory(account.profileDirectory, {
       ...(account.authuser === undefined ? {} : { authuser: account.authuser }),
     });
     this.accountIds[account.provider] = account.id;
@@ -299,11 +321,15 @@ export class AiProviderManager {
     const registry = this.options.accounts;
     if (!registry) return undefined;
     const normalized = normalizeProvider(provider);
+    const targetAdapter = this.adapters[normalized];
+    if (!targetAdapter) {
+      throw new Error(`Chưa khởi tạo adapter cho ${providerLabel(normalized)}.`);
+    }
     if (this.provider !== normalized) await this.selectProvider(normalized);
     const profileDirectory = !this.options.accountProfileRoot
-      ? this.adapters[normalized].currentProfileDirectory()
+      ? targetAdapter.currentProfileDirectory()
       : path.join(this.options.accountProfileRoot, `${normalized}-${Date.now().toString(36)}`);
-    await this.adapters[normalized].useProfileDirectory(profileDirectory);
+    await targetAdapter.useProfileDirectory(profileDirectory);
     delete this.accountIds[normalized];
     return undefined;
   }
@@ -317,6 +343,7 @@ export class AiProviderManager {
     if (!registry) return undefined;
     const provider = this.provider;
     const adapter = this.adapters[provider];
+    if (!adapter) return undefined;
     let identity = await adapter.readAccountIdentity();
     if (!identity) {
       const profileDir = adapter.currentProfileDirectory();
@@ -343,6 +370,7 @@ export class AiProviderManager {
     const registry = this.options.accounts;
     if (!registry) return undefined;
     const adapter = this.adapters[provider];
+    if (!adapter) return undefined;
     const hint = adapter.accountHint();
     const accounts = await registry.listFor(provider);
     const known = accounts.find((account) => (
@@ -378,11 +406,13 @@ export class AiProviderManager {
    */
   private async handleManualLoginWindowClosed(provider: AiProvider): Promise<void> {
     if (!this.options.accounts) return;
+    const adapter = this.adapters[provider];
+    if (!adapter) return;
     try {
       await new Promise((resolve) => setTimeout(resolve, 800));
-      let identity = await this.adapters[provider].readAccountAfterManualLogin();
+      let identity = await adapter.readAccountAfterManualLogin();
       if (!identity) {
-        const profileDir = this.adapters[provider].currentProfileDirectory();
+        const profileDir = adapter.currentProfileDirectory();
         const offline = await detectOfflineLoginIdentity(profileDir, provider).catch(() => undefined);
         if (offline?.hasEvidence) {
           identity = {
@@ -490,21 +520,63 @@ export class AiProviderManager {
    * reports its label. Accounts already tried are never revisited, which is the
    * "run through the list once" rule.
    */
-  private async rotateAccountAfterUsageLimit(error: unknown): Promise<string | undefined> {
+  private async rotateToNextAvailableAccount(
+    notice: string,
+    until?: string,
+    options: { allowCooldownWrapAround?: boolean } = {},
+  ): Promise<string | undefined> {
     const registry = this.options.accounts;
     if (!registry) return undefined;
-    const notice = usageLimitNotice(error);
-    if (!notice) return undefined;
     const accounts = await registry.listFor(this.provider);
     if (accounts.length < 2) return undefined;
     const currentId = this.accountIds[this.provider];
     if (currentId) {
-      await registry.markQuotaBlocked(currentId, notice, parseQuotaResetAt(notice));
+      await registry.markQuotaBlocked(currentId, notice, until);
     }
-    const next = accounts.find((account) => account.id !== currentId && !quotaBlocked(account));
+    let next = accounts.find((account) => account.id !== currentId && !quotaBlocked(account));
+    if (!next && options.allowCooldownWrapAround) {
+      const stalledWrapCandidates = accounts
+        .filter((account) =>
+          account.id !== currentId
+          && Boolean(account.quotaBlockedUntil)
+          && /tạm treo ô gửi/iu.test(account.quotaNotice ?? ""),
+        )
+        .sort((a, b) => Date.parse(a.quotaBlockedUntil!) - Date.parse(b.quotaBlockedUntil!));
+      next = stalledWrapCandidates[0];
+      if (next) {
+        await registry.clearQuota(next.id);
+      }
+    }
     if (!next) return undefined;
     await this.activateAccount(next.id);
     return next.label;
+  }
+
+  public async getProviderAccountCount(): Promise<number> {
+    const registry = this.options.accounts;
+    if (!registry) return 1;
+    const accounts = await registry.listFor(this.provider);
+    return Math.max(1, accounts.length);
+  }
+
+  private async rotateAccountAfterUsageLimit(error: unknown): Promise<string | undefined> {
+    const notice = usageLimitNotice(error);
+    if (!notice) return undefined;
+    return this.rotateToNextAvailableAccount(notice, parseQuotaResetAt(notice));
+  }
+
+  /** Xoay sang tài khoản ChatGPT kế tiếp khi ô nhập bị treo hoàn toàn sau khi đã tải lại & khởi động lại. */
+  public async rotateAccountOnStalledSubmit(
+    reason: string,
+    options: { allowCooldownWrapAround?: boolean } = {},
+  ): Promise<string | undefined> {
+    if (this.provider !== "chatgpt") return undefined;
+    const cooldownUntil = new Date(Date.now() + 15 * 60_000).toISOString();
+    return this.rotateToNextAvailableAccount(
+      `Tài khoản ChatGPT tạm treo ô gửi: ${reason.slice(0, 160)}`,
+      cooldownUntil,
+      options,
+    );
   }
 
   public onStatus(listener: (snapshot: AiProviderStatusSnapshot) => void): () => void {
@@ -609,16 +681,17 @@ export class AiProviderManager {
   }
 
   public async close(options?: ChatGptCloseOptions): Promise<void> {
-    await Promise.all([
-      this.adapters.chatgpt.close(options),
-      this.adapters.kimi.close(options),
-      this.adapters.deepseek.close(options),
-      this.adapters.gemini.close(options),
-    ]);
+    await Promise.all(
+      Object.values(this.adapters).map((adapter) => adapter?.close(options)),
+    );
   }
 
   private current(): ChatGptWebAdapter {
-    return this.adapters[this.provider];
+    const adapter = this.adapters[this.provider];
+    if (!adapter) {
+      throw new Error(`Chưa khởi tạo adapter cho ${providerLabel(this.provider)}.`);
+    }
+    return adapter;
   }
 
   private decorate(

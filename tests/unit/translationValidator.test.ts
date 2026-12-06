@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { findCrossTranslationRepetition, validateTranslation } from '../../src/core';
+import { findGenderTitleMismatches } from '../../src/core/translationValidator';
 
 function issueCodes(source: string, translation: string): string[] {
   return validateTranslation(source, translation).issues.map((issue) => issue.code);
@@ -278,5 +279,24 @@ describe('translation validator', () => {
       checkTruncation: false,
     });
     expect(result.valid).toBe(true);
+  });
+
+  it('detects gender-conflicting titles on locked characters without false positives on same-surname pairs', () => {
+    const femaleTeacherConflicts = findGenderTitleMismatches(
+      'Tiết Toán hôm nay do thầy Tào giảng bài. Bố của cô Tào rất vui.',
+      [{ zh: '曹老師', vi: 'Cô Tào', gender: 'female', role: 'Giáo viên Toán' }],
+    );
+    expect(femaleTeacherConflicts).toHaveLength(1);
+    expect(femaleTeacherConflicts[0]?.conflictText).toBe('thầy Tào');
+
+    // Must NOT flag bare surname when both a male and female character with surname Tào appear in the segment
+    const sharedSurnameConflicts = findGenderTitleMismatches(
+      'Bố của cô Tào Ái Lan là thầy Tào Lập Tân.',
+      [
+        { zh: '曹愛蘭', vi: 'Tào Ái Lan', gender: 'female', role: 'Giáo viên' },
+        { zh: '曹立新', vi: 'Tào Lập Tân', gender: 'male', role: 'Giáo viên' },
+      ],
+    );
+    expect(sharedSurnameConflicts).toHaveLength(0);
   });
 });

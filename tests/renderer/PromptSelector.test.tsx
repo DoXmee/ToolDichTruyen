@@ -9,7 +9,7 @@ function NumberingHarness({ suggestedChapterStart }: { suggestedChapterStart?: n
   const [outputChapterStart, setOutputChapterStart] = useState<number | undefined>();
   const [omitOutputChapterTitles, setOmitOutputChapterTitles] = useState(false);
   const [exportCombinedSourceChapters, setExportCombinedSourceChapters] = useState(false);
-  const [allowedAiProviders, setAllowedAiProviders] = useState<AiProvider[]>(['chatgpt', 'kimi', 'deepseek', 'gemini']);
+  const [allowedAiProviders, setAllowedAiProviders] = useState<AiProvider[]>(['chatgpt']);
 
   return (
     <PromptSelector
@@ -28,7 +28,7 @@ function NumberingHarness({ suggestedChapterStart }: { suggestedChapterStart?: n
         if (current.includes(provider)) {
           return current.length === 1 ? current : current.filter((candidate) => candidate !== provider);
         }
-        return (['chatgpt', 'kimi', 'deepseek', 'gemini'] as AiProvider[])
+        return (['chatgpt', 'qwen', 'deepseek', 'kimi', 'gemini'] as AiProvider[])
           .filter((candidate) => current.includes(candidate) || candidate === provider);
       })}
       onOmitOutputChapterTitlesChange={setOmitOutputChapterTitles}
@@ -40,24 +40,44 @@ function NumberingHarness({ suggestedChapterStart }: { suggestedChapterStart?: n
 afterEach(() => cleanup());
 
 describe('PromptSelector chapter output numbering', () => {
-  it('mặc định chọn cả 4 chatbot và không cho bỏ lựa chọn cuối cùng', () => {
+  it('hiển thị đúng thứ tự 5 chatbot, mặc định chỉ tích ChatGPT và không cho bỏ lựa chọn cuối cùng', () => {
     render(<NumberingHarness />);
+    const checkboxes = screen.getAllByRole('checkbox');
+    expect(checkboxes.map((el) => el.getAttribute('aria-label'))).toEqual([
+      'ChatGPT',
+      'Qwen AI',
+      'DeepSeek AI',
+      'Kimi AI',
+      'Gemini AI',
+    ]);
+
     const chatgpt = screen.getByRole('checkbox', { name: 'ChatGPT' });
-    const kimi = screen.getByRole('checkbox', { name: 'Kimi AI' });
+    const qwen = screen.getByRole('checkbox', { name: 'Qwen AI' });
     const deepseek = screen.getByRole('checkbox', { name: 'DeepSeek AI' });
+    const kimi = screen.getByRole('checkbox', { name: 'Kimi AI' });
     const gemini = screen.getByRole('checkbox', { name: 'Gemini AI' });
     expect(chatgpt).toBeChecked();
-    expect(kimi).toBeChecked();
+    expect(chatgpt).toBeDisabled();
+    expect(qwen).not.toBeChecked();
+    expect(deepseek).not.toBeChecked();
+    expect(kimi).not.toBeChecked();
+    expect(gemini).not.toBeChecked();
+
+    fireEvent.click(qwen);
+    fireEvent.click(deepseek);
+    fireEvent.click(kimi);
+    fireEvent.click(gemini);
+    expect(chatgpt).toBeEnabled();
+    expect(qwen).toBeChecked();
     expect(deepseek).toBeChecked();
+    expect(kimi).toBeChecked();
     expect(gemini).toBeChecked();
 
-    fireEvent.click(kimi);
+    fireEvent.click(qwen);
     fireEvent.click(deepseek);
+    fireEvent.click(kimi);
     fireEvent.click(gemini);
     expect(chatgpt).toBeChecked();
-    expect(kimi).not.toBeChecked();
-    expect(deepseek).not.toBeChecked();
-    expect(gemini).not.toBeChecked();
     expect(chatgpt).toBeDisabled();
   });
 

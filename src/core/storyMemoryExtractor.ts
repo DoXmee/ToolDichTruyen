@@ -298,6 +298,319 @@ export function transcribeHanViet(chinese: string): string | undefined {
 }
 
 /**
+ * Canonical Vietnamese readings for Chinese surnames (especially multi-reading surnames like 盧, 周, 曹, 于, 沈)
+ * so every entity sharing a Chinese surname character stays 100% consistent across a novel.
+ */
+export const CANONICAL_SURNAME_DEFAULTS: Readonly<Record<string, string>> = {
+  '卢': 'Lô', '盧': 'Lô',
+  '周': 'Chu',
+  '曹': 'Tào',
+  '郝': 'Hách',
+  '沈': 'Thẩm',
+  '于': 'Vu',
+  '郁': 'Úc', '鬱': 'Úc',
+  '姜': 'Khương',
+  '徐': 'Từ',
+  '朱': 'Chu',
+  '余': 'Dư',
+  '俞': 'Du',
+  '任': 'Nhậm',
+  '贾': 'Giả', '賈': 'Giả',
+  '贺': 'Hạ', '賀': 'Hạ',
+  '夏': 'Hạ',
+  '叶': 'Diệp', '葉': 'Diệp',
+  '戴': 'Đới',
+  '薛': 'Tiết',
+  '顾': 'Cố', '顧': 'Cố',
+  '苏': 'Tô', '蘇': 'Tô',
+  '陆': 'Lục', '陸': 'Lục',
+  '韩': 'Hàn', '韓': 'Hàn',
+  '楚': 'Sở',
+  '江': 'Giang',
+  '高': 'Cao',
+  '胡': 'Hồ',
+  '苗': 'Miêu',
+  '凌': 'Lăng', '淩': 'Lăng',
+  '陈': 'Trần', '陳': 'Trần',
+  '张': 'Trương', '張': 'Trương',
+  '王': 'Vương',
+  '李': 'Lý',
+  '刘': 'Lưu', '劉': 'Lưu',
+  '赵': 'Triệu', '趙': 'Triệu',
+  '杨': 'Dương', '楊': 'Dương',
+  '黄': 'Hoàng', '黃': 'Hoàng',
+  '吴': 'Ngô', '吳': 'Ngô',
+  '郑': 'Trịnh', '鄭': 'Trịnh',
+  '孙': 'Tôn', '孫': 'Tôn',
+  '马': 'Mã', '馬': 'Mã',
+  '林': 'Lâm',
+  '何': 'Hà',
+  '许': 'Hứa', '許': 'Hứa',
+  '梁': 'Lương',
+  '谢': 'Tạ', '謝': 'Tạ',
+  '唐': 'Đường',
+  '邓': 'Đặng', '鄧': 'Đặng',
+  '萧': 'Tiêu', '蕭': 'Tiêu',
+  '冯': 'Phùng', '馮': 'Phùng',
+  '程': 'Trình',
+  '袁': 'Viên',
+  '田': 'Điền',
+  '孟': 'Mạnh',
+  '白': 'Bạch',
+  '宋': 'Tống',
+  '秦': 'Tần',
+  '方': 'Phương',
+  '严': 'Nghiêm', '嚴': 'Nghiêm',
+  '魏': 'Ngụy',
+  '陶': 'Đào',
+  '廖': 'Liêu',
+  '崔': 'Thôi',
+  '谭': 'Đàm', '譚': 'Đàm',
+  '范': 'Phạm',
+  '石': 'Thạch',
+  '姚': 'Diêu',
+  '董': 'Đổng',
+  '潘': 'Phan',
+  '蒋': 'Tưởng', '蔣': 'Tưởng',
+  '齐': 'Tề', '齊': 'Tề',
+  '雷': 'Lôi',
+  '杜': 'Đỗ',
+  '丁': 'Đinh',
+  '傅': 'Phó',
+  '钟': 'Chung', '鍾': 'Chung',
+  '乔': 'Kiều', '喬': 'Kiều',
+  '闫': 'Diêm', '閆': 'Diêm',
+  '邱': 'Khâu',
+  '侯': 'Hầu',
+  '段': 'Đoạn',
+  '武': 'Vũ',
+  '彭': 'Bành',
+  '曾': 'Tăng',
+  '钱': 'Tiền', '錢': 'Tiền',
+  '毛': 'Mao',
+  '裴': 'Bùi',
+  '温': 'Ôn', '溫': 'Ôn',
+  '庄': 'Trang', '莊': 'Trang',
+  '蔡': 'Thái',
+  '吕': 'Lữ', '呂': 'Lữ',
+};
+
+const CHINESE_TITLE_SUFFIX_ENTRIES: ReadonlyArray<{ zh: string; vi: string; gender?: 'male' | 'female' }> = [
+  { zh: '副市长', vi: 'Phó thị trưởng' },
+  { zh: '副市長', vi: 'Phó thị trưởng' },
+  { zh: '市长', vi: 'Thị trưởng' },
+  { zh: '市長', vi: 'Thị trưởng' },
+  { zh: '副主任', vi: 'Phó chủ nhiệm' },
+  { zh: '主任', vi: 'Chủ nhiệm' },
+  { zh: '副厂长', vi: 'Phó xưởng trưởng' },
+  { zh: '副廠長', vi: 'Phó xưởng trưởng' },
+  { zh: '厂长', vi: 'Xưởng trưởng' },
+  { zh: '廠長', vi: 'Xưởng trưởng' },
+  { zh: '副处长', vi: 'Phó xử trưởng' },
+  { zh: '副處長', vi: 'Phó xử trưởng' },
+  { zh: '处长', vi: 'Xử trưởng' },
+  { zh: '處長', vi: 'Xử trưởng' },
+  { zh: '副局长', vi: 'Phó cục trưởng' },
+  { zh: '副局長', vi: 'Phó cục trưởng' },
+  { zh: '局长', vi: 'Cục trưởng' },
+  { zh: '局長', vi: 'Cục trưởng' },
+  { zh: '副科长', vi: 'Phó khoa trưởng' },
+  { zh: '副科長', vi: 'Phó khoa trưởng' },
+  { zh: '科长', vi: 'Khoa trưởng' },
+  { zh: '科長', vi: 'Khoa trưởng' },
+  { zh: '副队长', vi: 'Phó đội trưởng' },
+  { zh: '副隊長', vi: 'Phó đội trưởng' },
+  { zh: '大队长', vi: 'Đại đội trưởng' },
+  { zh: '大隊長', vi: 'Đại đội trưởng' },
+  { zh: '队长', vi: 'Đội trưởng' },
+  { zh: '隊長', vi: 'Đội trưởng' },
+  { zh: '副书记', vi: 'Phó bí thư' },
+  { zh: '副書記', vi: 'Phó bí thư' },
+  { zh: '书记', vi: 'Bí thư' },
+  { zh: '書記', vi: 'Bí thư' },
+  { zh: '干事', vi: 'Cán sự' },
+  { zh: '幹事', vi: 'Cán sự' },
+  { zh: '秘书', vi: 'Thư ký' },
+  { zh: '秘書', vi: 'Thư ký' },
+  { zh: '教授', vi: 'Giáo sư' },
+  { zh: '医生', vi: 'Bác sĩ' },
+  { zh: '醫生', vi: 'Bác sĩ' },
+  { zh: '大夫', vi: 'Bác sĩ' },
+  { zh: '老师', vi: 'Giáo viên' },
+  { zh: '老師', vi: 'Giáo viên' },
+  { zh: '同志', vi: 'Đồng chí' },
+];
+
+const VIETNAMESE_TITLE_PHRASES = [
+  'phó thị trưởng', 'thị trưởng', 'phó chủ nhiệm', 'chủ nhiệm', 'phó xưởng trưởng', 'xưởng trưởng',
+  'phó xử trưởng', 'xử trưởng', 'phó xứ trưởng', 'xứ trưởng', 'phó cục trưởng', 'cục trưởng',
+  'phó khoa trưởng', 'khoa trưởng', 'phó đội trưởng', 'đội trưởng', 'đại đội trưởng',
+  'phó bí thư', 'bí thư', 'cán sự', 'thư ký', 'giáo sư', 'bác sĩ', 'lão sư', 'giáo viên',
+  'đồng chí', 'kinh lý', 'tổng giám đốc', 'phó tổng giám đốc', 'giám đốc', 'phó giám đốc',
+  'tổng công trình sư', 'tổng tài', 'cô giáo', 'thầy giáo',
+];
+
+function capitalizeFirstWord(text: string): string {
+  const t = text.trim();
+  if (!t) return '';
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+/**
+ * Builds the canonical surname reading map for a specific novel by combining confirmed
+ * multi-character person entities in the story with CANONICAL_SURNAME_DEFAULTS.
+ */
+export function buildStorySurnameMap(
+  entities: ReadonlyArray<{ chinese?: string; source?: string; vietnamese?: string; vi?: string; category?: string }>,
+): Map<string, string> {
+  const map = new Map<string, string>();
+
+  // 1. Seed defaults first
+  for (const [zhChar, viReading] of Object.entries(CANONICAL_SURNAME_DEFAULTS)) {
+    map.set(zhChar, viReading);
+    map.set(sify(zhChar), viReading);
+  }
+
+  // 2. Lock story-specific readings from full personal names (non-title entities) if valid in dictionary
+  for (const ent of entities) {
+    if (ent.category && ent.category !== 'character' && ent.category !== 'person') continue;
+    const zh = (ent.chinese || ent.source || '').trim();
+    const vi = (ent.vietnamese || ent.vi || '').trim();
+    if (!zh || !vi || zh.length < 2 || zh.length > 3) continue;
+    if (CHINESE_TITLE_SUFFIX_ENTRIES.some((t) => zh.endsWith(t.zh))) continue;
+
+    const firstZh = zh[0]!;
+    if (!CHINESE_SURNAMES.has(firstZh)) continue;
+
+    const viWords = vi.split(/\s+/);
+    if (viWords.length < 2 || viWords.length !== zh.length) continue;
+    const candidateSurname = viWords[0]!;
+    const dictReadings = HAN_VIET_MAP[firstZh] || HAN_VIET_MAP[sify(firstZh)] || [];
+    const matchesDict = dictReadings.some(
+      (r) => r.toLowerCase() === candidateSurname.toLowerCase(),
+    );
+    if (matchesDict && !CANONICAL_SURNAME_DEFAULTS[firstZh]) {
+      const normalized = capitalizeFirstWord(candidateSurname);
+      map.set(firstZh, normalized);
+      map.set(sify(firstZh), normalized);
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Normalizes an entity's Vietnamese name:
+ * 1. Auto-flips `[Surname] + [Title]` -> `[Title] + [Surname]` when the Chinese source clearly ends
+ *    with an official/teacher title suffix (zero extra AI round-trips).
+ * 2. Flags `ambiguousTitleOrder` when Vietnamese ends with a title word but Chinese isn't a clear
+ *    `Surname + Title` pattern so AI verification can disambiguate.
+ * 3. Synchronizes surname reading against the story's canonical surname map (`盧 -> Lô`, `周 -> Chu`...).
+ */
+export function normalizeEntityVietnameseName(
+  chinese: string,
+  vietnamese: string,
+  options?: { gender?: string; surnameMap?: ReadonlyMap<string, string> },
+): { vietnamese: string; ambiguousTitleOrder: boolean; autoFlippedTitle: boolean } {
+  const zh = (chinese || '').trim();
+  let vi = (vietnamese || '').trim();
+  if (!zh || !vi) {
+    return { vietnamese: vi, ambiguousTitleOrder: false, autoFlippedTitle: false };
+  }
+
+  const surnameChar = zh[0]!;
+  const hasSingleSurname = CHINESE_SURNAMES.has(surnameChar);
+  const canonicalSurname =
+    options?.surnameMap?.get(surnameChar) ||
+    options?.surnameMap?.get(sify(surnameChar)) ||
+    CANONICAL_SURNAME_DEFAULTS[surnameChar] ||
+    CANONICAL_SURNAME_DEFAULTS[sify(surnameChar)];
+
+  const matchedTitle = hasSingleSurname
+    ? CHINESE_TITLE_SUFFIX_ENTRIES.find((t) => zh.slice(1) === t.zh || sify(zh.slice(1)) === sify(t.zh))
+    : undefined;
+
+  let autoFlippedTitle = false;
+
+  if (matchedTitle) {
+    const viLower = vi.toLowerCase();
+    const surnameDisplay = canonicalSurname || capitalizeFirstWord(vi.split(/\s+/)[0] || '');
+
+    // Teacher titles ("老師/老师") normalize cleanly by known gender
+    if (matchedTitle.zh === '老师' || matchedTitle.zh === '老師') {
+      if (options?.gender === 'female') {
+        vi = `cô ${surnameDisplay}`;
+        autoFlippedTitle = true;
+      } else if (options?.gender === 'male') {
+        vi = `thầy ${surnameDisplay}`;
+        autoFlippedTitle = true;
+      }
+    }
+
+    // Check reversed Vietnamese form "<Surname> <title>" (e.g. "Giang xử trưởng", "Hồ khoa trưởng", "Lư phó thị trưởng")
+    if (!autoFlippedTitle) {
+      for (const phrase of VIETNAMESE_TITLE_PHRASES) {
+        const escaped = phrase.replace(/\s+/gu, '\\s+');
+        const reversedMatch = new RegExp(`^([^\\s]+)\\s+(${escaped})$`, 'iu').exec(viLower);
+        if (reversedMatch) {
+          // Preserve exact Vietnamese title wording returned by AI (e.g. "xử trưởng" or "xứ trưởng"), capitalized at start
+          const rawWords = vi.split(/\s+/);
+          const titleText = rawWords.slice(1).join(' ');
+          const actualSurname = canonicalSurname || capitalizeFirstWord(rawWords[0]!);
+          vi = `${capitalizeFirstWord(titleText)} ${actualSurname}`;
+          autoFlippedTitle = true;
+          break;
+        }
+      }
+    }
+
+    // Also normalize surname inside already-flipped "<Title> <Surname>" (e.g. "Phó thị trưởng Lư" -> "Phó thị trưởng Lô")
+    if (!autoFlippedTitle && canonicalSurname) {
+      for (const phrase of VIETNAMESE_TITLE_PHRASES) {
+        const escaped = phrase.replace(/\s+/gu, '\\s+');
+        const forwardMatch = new RegExp(`^(${escaped})\\s+([^\\s]+)$`, 'iu').exec(vi);
+        if (forwardMatch) {
+          const titlePart = forwardMatch[1]!;
+          const oldSurname = forwardMatch[2]!;
+          const dictReadings = HAN_VIET_MAP[surnameChar] || HAN_VIET_MAP[sify(surnameChar)] || [];
+          const isValidDictSurname = dictReadings.some((r) => r.toLowerCase() === oldSurname.toLowerCase());
+          if (isValidDictSurname && oldSurname.toLowerCase() !== canonicalSurname.toLowerCase()) {
+            const prefix = /^(cô|thầy|chú|bác|thím|ông|bà)$/iu.test(titlePart)
+              ? titlePart.toLowerCase()
+              : capitalizeFirstWord(titlePart);
+            vi = `${prefix} ${canonicalSurname}`;
+          }
+          break;
+        }
+      }
+    }
+
+    return { vietnamese: vi, ambiguousTitleOrder: false, autoFlippedTitle };
+  }
+
+  // Non-title full person name: synchronize surname word if Chinese has canonical surname and multi-word Vi
+  if (hasSingleSurname && canonicalSurname && zh.length >= 2 && zh.length <= 4) {
+    const words = vi.split(/\s+/);
+    if (words.length >= 2 && words.length === zh.length) {
+      const firstWord = words[0]!;
+      const dictReadings = HAN_VIET_MAP[surnameChar] || HAN_VIET_MAP[sify(surnameChar)] || [];
+      const isKnownReading = dictReadings.some((r) => r.toLowerCase() === firstWord.toLowerCase());
+      if (isKnownReading && firstWord.toLowerCase() !== canonicalSurname.toLowerCase()) {
+        words[0] = canonicalSurname;
+        vi = words.join(' ');
+      }
+    }
+  }
+
+  // Detect ambiguous "[Word] + [title]" where Chinese isn't clearly [Surname] + [TitleSuffix]
+  const ambiguous = VIETNAMESE_TITLE_PHRASES.some((phrase) =>
+    new RegExp(`^[^\\s]+\\s+${phrase.replace(/\s+/gu, '\\s+')}$`, 'iu').test(vi),
+  );
+
+  return { vietnamese: vi, ambiguousTitleOrder: ambiguous, autoFlippedTitle };
+}
+
+/**
  * Checks if target context directly adjoins a personal title/honorific to the Vietnamese name.
  */
 function hasDirectHonorific(normVn: string, normTgt: string): boolean {

@@ -7,7 +7,9 @@ import { HuliwangBrowserBridge } from "../../src/main/storySources/HuliwangBrows
 import { StorySourceService } from "../../src/main/storySources/StorySourceService";
 import { TimotxtF24092Decoder, containsTimotxtEncodedCodepoints } from "../../src/main/storySources/timotxtDecoder";
 
-describe("live TimoTXT extension bridge", () => {
+const live = process.env.RUN_TIMOTXT_LIVE === "1" ? describe : describe.skip;
+
+live("live TimoTXT extension bridge", () => {
   let browser: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
   let profileDirectory = "";
   let storyProfile = "";

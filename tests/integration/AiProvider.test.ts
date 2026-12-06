@@ -2,9 +2,13 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { AiProviderManager } from '../../src/main/ai/AiProviderManager'
+import { AiAccountRotatedError, AiProviderManager } from '../../src/main/ai/AiProviderManager'
 import { AccountRegistry } from '../../src/main/accounts/AccountRegistry'
-import type { ChatGptWebAdapter, ChatGptStatusSnapshot } from '../../src/main/chatgpt/ChatGptWebAdapter'
+import {
+  ChatGptUsageLimitError,
+  type ChatGptWebAdapter,
+  type ChatGptStatusSnapshot,
+} from '../../src/main/chatgpt/ChatGptWebAdapter'
 import { DEEPSEEK_SELECTORS, GEMINI_SELECTORS, KIMI_SELECTORS } from '../../src/main/chatgpt/selectors'
 import { TranslationJobRunner, type TranslationEvent } from '../../src/main/translation/TranslationJobRunner'
 
@@ -604,7 +608,7 @@ describe('AI provider integration', () => {
     expect(selected).toEqual(['gemini'])
     expect((saved.get(jobId) as { aiProvider?: string }).aiProvider).toBe('gemini')
     expect((saved.get(jobId) as { allowedAiProviders?: string[] }).allowedAiProviders).toEqual([
-      'chatgpt', 'kimi', 'deepseek', 'gemini',
+      'chatgpt', 'deepseek', 'kimi', 'gemini',
     ])
   })
 
@@ -724,6 +728,136 @@ describe('AI provider integration', () => {
     expect(activeAccount?.profileDirectory).toBe(newProfile)
 
     await rm(directory, { recursive: true, force: true }).catch(() => {})
+  })
+
+  it('rotates ChatGPT account with AiAccountRotatedError when ChatGptUsageLimitError occurs', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'chatgpt-quota-rotate-'))
+    try {
+      const accounts = new AccountRegistry(directory)
+      const first = await accounts.register({
+        provider: 'chatgpt',
+        label: 'Alexander Bryant',
+        profileDirectory: path.join(directory, 'p1'),
+      })
+      const second = await accounts.register({
+        provider: 'chatgpt',
+        label: 'Thành Đông',
+        profileDirectory: path.join(directory, 'p2'),
+      })
+
+      const chatgpt = fakeAdapter({ status: 'ready' })
+      chatgpt.sendAndWait.mockRejectedValueOnce(
+        new ChatGptUsageLimitError('ChatGPT đã hết hạn mức sử dụng hiện tại: "You reached your Free plan limit"'),
+      )
+
+      const manager = new AiProviderManager({
+        initialProvider: 'chatgpt',
+        chatgpt: chatgpt as unknown as ChatGptWebAdapter,
+        kimi: fakeAdapter() as unknown as ChatGptWebAdapter,
+        deepseek: fakeAdapter() as unknown as ChatGptWebAdapter,
+        gemini: fakeAdapter() as unknown as ChatGptWebAdapter,
+        accounts,
+      })
+
+      await manager.activateAccount(first.id)
+      await expect(manager.sendAndWait('Prompt test quota')).rejects.toBeInstanceOf(AiAccountRotatedError)
+
+      expect(manager.activeAccountId('chatgpt')).toBe(second.id)
+      const storedFirst = (await accounts.listFor('chatgpt')).find((a) => a.id === first.id)
+      expect(storedFirst?.quotaNotice).toContain('hết hạn mức sử dụng hiện tại')
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => {})
+    }
+  })
+
+  it('rotateAccountOnStalledSubmit switches to next ChatGPT account and assigns 15-minute cooldown', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'chatgpt-stalled-rotate-'))
+    try {
+      const accounts = new AccountRegistry(directory)
+      const first = await accounts.register({
+        provider: 'chatgpt',
+        label: 'Alexander Bryant',
+        profileDirectory: path.join(directory, 'p1'),
+      })
+      const second = await accounts.register({
+        provider: 'chatgpt',
+        label: 'Thành Đông',
+        profileDirectory: path.join(directory, 'p2'),
+      })
+
+      const manager = new AiProviderManager({
+        initialProvider: 'chatgpt',
+        chatgpt: fakeAdapter({ status: 'ready' }) as unknown as ChatGptWebAdapter,
+        kimi: fakeAdapter() as unknown as ChatGptWebAdapter,
+        deepseek: fakeAdapter() as unknown as ChatGptWebAdapter,
+        gemini: fakeAdapter() as unknown as ChatGptWebAdapter,
+        accounts,
+      })
+
+      await manager.activateAccount(first.id)
+      const rotatedTo = await manager.rotateAccountOnStalledSubmit('nút gửi không phản hồi')
+      expect(rotatedTo).toBe('Thành Đông')
+      expect(manager.activeAccountId('chatgpt')).toBe(second.id)
+
+      const storedFirst = (await accounts.listFor('chatgpt')).find((a) => a.id === first.id)
+      expect(storedFirst?.quotaNotice).toContain('tạm treo ô gửi')
+      expect(Date.parse(storedFirst?.quotaBlockedUntil ?? '')).toBeGreaterThan(Date.now() + 10 * 60_000)
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => {})
+    }
+  })
+
+  it('rotateAccountOnStalledSubmit wrap-around returns to earliest stalled account without unblocking genuine daily quota accounts', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'chatgpt-stalled-wrap-'))
+    try {
+      const accounts = new AccountRegistry(directory)
+      const accA = await accounts.register({
+        provider: 'chatgpt',
+        label: 'AccA',
+        profileDirectory: path.join(directory, 'pa'),
+      })
+      const accB = await accounts.register({
+        provider: 'chatgpt',
+        label: 'AccB',
+        profileDirectory: path.join(directory, 'pb'),
+      })
+      const accCQuota = await accounts.register({
+        provider: 'chatgpt',
+        label: 'AccCQuota',
+        profileDirectory: path.join(directory, 'pc'),
+      })
+      // AccC hit genuine plan quota -> must NEVER be reused by wrap-around!
+      await accounts.markQuotaBlocked(
+        accCQuota.id,
+        "You've hit the Free plan limit for GPT-4o.",
+        new Date(Date.now() + 6 * 3600_000).toISOString(),
+      )
+
+      const manager = new AiProviderManager({
+        initialProvider: 'chatgpt',
+        chatgpt: fakeAdapter({ status: 'ready' }) as unknown as ChatGptWebAdapter,
+        kimi: fakeAdapter() as unknown as ChatGptWebAdapter,
+        deepseek: fakeAdapter() as unknown as ChatGptWebAdapter,
+        gemini: fakeAdapter() as unknown as ChatGptWebAdapter,
+        accounts,
+      })
+
+      await manager.activateAccount(accA.id)
+      expect(await manager.rotateAccountOnStalledSubmit('Suy luận:disabled')).toBe('AccB')
+      await new Promise((r) => setTimeout(r, 5))
+      // Now both AccA (stalled) and AccB (stalled) + AccCQuota (quota limit) are blocked:
+      expect(await manager.rotateAccountOnStalledSubmit('Suy luận:disabled')).toBeUndefined()
+      // With allowCooldownWrapAround, wraps cleanly back to AccA and never selects AccCQuota:
+      const wrapped = await manager.rotateAccountOnStalledSubmit('Suy luận:disabled', {
+        allowCooldownWrapAround: true,
+      })
+      expect(wrapped).toBe('AccA')
+      expect(manager.activeAccountId('chatgpt')).toBe(accA.id)
+      const storedQuota = (await accounts.listFor('chatgpt')).find((a) => a.id === accCQuota.id)
+      expect(storedQuota?.quotaNotice).toContain('Free plan limit')
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => {})
+    }
   })
 })
 

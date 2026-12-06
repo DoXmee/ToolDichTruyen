@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { BrowserContext, Page, Response } from "playwright-core";
+import { configureOptimizedBrowserContext, type OptimizedBrowserContext } from "../../src/main/browserOptimization";
 import {
   classifyCloudflareChallenge,
   PlaywrightPageClient,
@@ -155,5 +156,92 @@ describe("PlaywrightPageClient Cloudflare status tracking", () => {
 
     const snapshot = await client.visit(requestedUrl);
     expect(snapshot).toMatchObject({ status: 200, title: "第13章" });
+  });
+
+  it("reuses the initial tab under single-tab optimization instead of triggering auto-close ERR_ABORTED", async () => {
+    const mainFrame = {};
+    const pageListeners = new Map<string, Array<(payload: unknown) => void>>();
+    const contextListeners = new Map<string, Array<(page: Page) => void>>();
+    const pages: Page[] = [];
+
+    const createMockPage = (initialUrl: string): Page => {
+      let closed = false;
+      let currentUrl = initialUrl;
+      const mockPage = {
+        on: (event: string, handler: (payload: unknown) => void) => {
+          const list = pageListeners.get(event) ?? [];
+          list.push(handler);
+          pageListeners.set(event, list);
+        },
+        mainFrame: () => mainFrame,
+        url: () => currentUrl,
+        isClosed: () => closed,
+        goto: vi.fn(async (targetUrl: string) => {
+          if (closed) throw new Error("page.goto: net::ERR_ABORTED; maybe frame was detached?");
+          currentUrl = targetUrl;
+          return {
+            status: () => 200,
+            url: () => targetUrl,
+            frame: () => mainFrame,
+            request: () => ({ isNavigationRequest: () => true, url: () => targetUrl }),
+          } as unknown as Response;
+        }),
+        evaluate: async () => documentData({
+          url: currentUrl,
+          title: "Xbanxia book",
+          bodyText: "Mục lục truyện hợp lệ với đủ nội dung kiểm tra.",
+          challenge: "none",
+        }),
+        close: vi.fn(async () => {
+          closed = true;
+          (pageListeners.get("close") ?? []).forEach((h) => h(mockPage));
+        }),
+      } as unknown as Page;
+      return mockPage;
+    };
+
+    const initialTab = createMockPage("about:blank");
+    pages.push(initialTab);
+
+    const newPageSpy = vi.fn(async () => {
+      const fresh = createMockPage("about:blank");
+      pages.push(fresh);
+      (contextListeners.get("page") ?? []).forEach((listener) => listener(fresh));
+      await Promise.resolve();
+      return fresh;
+    });
+
+    const context = {
+      pages: () => pages,
+      newPage: newPageSpy,
+      on: (event: string, listener: (p: Page) => void) => {
+        const list = contextListeners.get(event) ?? [];
+        list.push(listener);
+        contextListeners.set(event, list);
+      },
+      route: vi.fn(async () => undefined),
+    } as unknown as OptimizedBrowserContext;
+
+    await configureOptimizedBrowserContext(context);
+
+    const networkGuard = {
+      assert: async () => undefined,
+      clearNavigationFailure: () => undefined,
+      takeNavigationFailure: () => undefined,
+    };
+    const client = new PlaywrightPageClient(context, networkGuard as never);
+
+    const snapshot = await client.visit("https://www.xbanxia.cc/books/418560.html");
+    expect(snapshot).toMatchObject({ status: 200, title: "Xbanxia book" });
+    expect(newPageSpy).not.toHaveBeenCalled();
+    expect(initialTab.close).not.toHaveBeenCalled();
+
+    // If the active tab is later closed externally, visit recovers cleanly by opening a fresh exempt page
+    await initialTab.close();
+    pages.length = 0;
+    const recovered = await client.visit("https://www.xbanxia.cc/books/418560.html");
+    expect(recovered).toMatchObject({ status: 200, title: "Xbanxia book" });
+    expect(newPageSpy).toHaveBeenCalledTimes(1);
+    expect(pages[0]!.isClosed()).toBe(false);
   });
 });

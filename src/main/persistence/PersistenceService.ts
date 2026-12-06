@@ -151,7 +151,7 @@ export class PersistenceService {
                 createdAt: job.createdAt,
                 updatedAt: job.updatedAt,
                 status: job.status,
-                aiProvider: job.aiProvider === 'kimi' || job.aiProvider === 'deepseek' || job.aiProvider === 'gemini'
+                aiProvider: job.aiProvider === 'qwen' || job.aiProvider === 'kimi' || job.aiProvider === 'deepseek' || job.aiProvider === 'gemini'
                   ? job.aiProvider
                   : 'chatgpt',
                 totalSegments: job.segments.length,
@@ -226,7 +226,7 @@ export class PersistenceService {
 
   public async getAiProvider(): Promise<AiProvider> {
     const provider = (await this.settingsStore.read(EMPTY_SETTINGS)).aiProvider;
-    return provider === "kimi" || provider === "deepseek" || provider === "gemini"
+    return provider === "qwen" || provider === "kimi" || provider === "deepseek" || provider === "gemini"
       ? provider
       : "chatgpt";
   }
@@ -234,6 +234,7 @@ export class PersistenceService {
   public async setAiProvider(provider: AiProvider): Promise<AiProvider> {
     if (
       provider !== "chatgpt"
+      && provider !== "qwen"
       && provider !== "kimi"
       && provider !== "deepseek"
       && provider !== "gemini"

@@ -59,6 +59,8 @@ export const CHATGPT_SELECTORS: ChatWebSelectors = Object.freeze({
   composer: [
     "#prompt-textarea",
     '[data-testid="prompt-textarea"]',
+    'div[contenteditable="true"].ProseMirror[data-composer-markdown]',
+    'div[contenteditable="true"][role="textbox"][aria-label*="ChatGPT" i]',
     'div[contenteditable="true"].ProseMirror',
     'div[contenteditable="true"][role="textbox"]',
     'div[contenteditable="true"][data-composer-markdown]',
@@ -72,6 +74,8 @@ export const CHATGPT_SELECTORS: ChatWebSelectors = Object.freeze({
     'button[data-testid="fruitjuice-send-button"]',
     'button[aria-label="Send prompt"]',
     'button[aria-label="Send message"]',
+    'button[aria-label="Send"]',
+    'button[aria-label="Gửi"]',
     'button[aria-label*="Gửi lời nhắc" i]',
     'button[aria-label*="Gửi tin nhắn" i]',
     'button[aria-label*="Gửi" i]',
@@ -84,9 +88,11 @@ export const CHATGPT_SELECTORS: ChatWebSelectors = Object.freeze({
     'button[data-testid*="stop" i]',
     'button[aria-label="Stop streaming"]',
     'button[aria-label="Stop generating"]',
+    'button[aria-label="Dừng truyền phát"]',
+    'button[aria-label="Dừng tạo"]',
     'button[aria-label*="Dừng" i]',
     'button[aria-label*="stop" i]',
-    'button:has(svg rect)',
+    'button[data-testid="send-button"]:has(svg rect)',
     '[data-testid="fruitjuice-send-button"]:has(rect)',
   ] as const,
   reasoningButton: [
@@ -132,6 +138,10 @@ export const CHATGPT_SELECTORS: ChatWebSelectors = Object.freeze({
   ] as const,
   toolConversationUserMessages: [
     '[data-message-author-role="user"]',
+    '[data-user-message-bubble="true"]',
+    'div[data-chatgpt-search-unit-key$=":user"]',
+    'div[data-content-search-unit-key$=":user"]',
+    '[class*="group/user-message"]',
     'article:has([data-message-author-role="user"])',
     '[data-testid^="conversation-turn-"]:has([data-message-author-role="user"])',
     '[data-testid^="conversation-turn-"] [data-message-author-role="user"]',
@@ -163,8 +173,12 @@ export const CHATGPT_SELECTORS: ChatWebSelectors = Object.freeze({
   currentConversationMenu: [
     '[data-testid="thread-header-right-actions"] button[data-testid="conversation-options-button"]',
     '[data-testid="thread-header-right-actions-container"] button[data-testid="conversation-options-button"]',
+    '[data-testid="thread-header-right-actions"] button[aria-label*="Hành động trong trò chuyện" i]',
+    '[data-testid="thread-header-right-actions-container"] button[aria-label*="Hành động trong trò chuyện" i]',
     'main button[data-testid="conversation-options-button"]',
     '[role="main"] button[data-testid="conversation-options-button"]',
+    'main button[aria-label*="Hành động trong trò chuyện" i]',
+    '[role="main"] button[aria-label*="Hành động trong trò chuyện" i]',
     'main button[aria-label="Open conversation options"]',
     '[role="main"] button[aria-label="Open conversation options"]',
     'main button[aria-label="Conversation options"]',
@@ -173,19 +187,28 @@ export const CHATGPT_SELECTORS: ChatWebSelectors = Object.freeze({
     '[role="main"] button[aria-label="Mở tùy chọn cuộc trò chuyện"]',
     'main button[aria-label="Tùy chọn cuộc trò chuyện"]',
     '[role="main"] button[aria-label="Tùy chọn cuộc trò chuyện"]',
-    'button[aria-label*="Hành động trong trò chuyện" i]',
-    'button[aria-label*="Tùy chọn thanh bên Trò chuyện" i]',
+    'main button[aria-label="Tùy chọn trò chuyện"]',
+    '[role="main"] button[aria-label="Tùy chọn trò chuyện"]',
   ] as const,
   deleteCurrentConversation: [
     '[role="menu"] [role="menuitem"][data-testid="delete-conversation"]',
     '[role="menu"] [role="menuitem"][data-testid="delete-conversation-menu-item"]',
     '[role="menu"] [role="menuitem"]:text-is("Delete")',
     '[role="menu"] [role="menuitem"]:text-is("Xóa")',
+    '[role="menu"] [role="menuitem"]:text-is("Xoá")',
+    '[role="menu"] [role="menuitem"]:has-text("Delete")',
+    '[role="menu"] [role="menuitem"]:has-text("Xóa")',
+    '[role="menu"] [role="menuitem"]:has-text("Xoá")',
   ] as const,
   confirmDeleteConversation: [
     '[role="dialog"] button[data-testid="delete-conversation-confirm-button"]',
     '[role="dialog"] button:text-is("Delete")',
     '[role="dialog"] button:text-is("Xóa")',
+    '[role="dialog"] button:text-is("Xoá")',
+    '[role="dialog"] button:has-text("Xoá cuộc trò chuyện")',
+    '[role="dialog"] button:has-text("Xóa cuộc trò chuyện")',
+    '[role="dialog"] button:has-text("Delete conversation")',
+    '[role="dialog"] button:has-text("Delete chat")',
   ] as const,
   retryButton: [
     'button:has-text("Retry")',
@@ -529,4 +552,95 @@ export const GEMINI_SELECTORS: ChatWebSelectors = Object.freeze({
   // `https://gemini.google.com/app` — no `/app/{id}` ever appears — so the chat
   // is identified by the tool's own ownership marker instead.
   conversationIdInUrl: false,
+});
+
+export const QWEN_SELECTORS: ChatWebSelectors = Object.freeze({
+  composer: [
+    'textarea.message-input-textarea[placeholder="Ask Qwen"]',
+    'textarea.message-input-textarea',
+    'textarea[placeholder*="Ask Qwen" i]',
+  ] as const,
+  sendButton: [
+    'div.chat-prompt-send-button > button.send-button[aria-label="Send"]',
+    'button.send-button[aria-label="Send"]',
+    'button[aria-label="Send"]',
+  ] as const,
+  stopButton: [
+    'button.stop-button[aria-label="Stop"]',
+    'button.stop-button',
+    'button[aria-label="Stop"]',
+  ] as const,
+  // CRITICAL: `.qwen-chat-message-assistant` also wraps `.qwen-chat-thinking-tool-status-card-wraper`
+  // ("Thinking completed") as a sibling before the real answer. Target ONLY `.phase-answer`
+  // so thinking status labels never leak into translated novel text.
+  assistantMessages: [
+    'div.qwen-chat-message-assistant div.response-message-content.t2t.phase-answer',
+    'div.response-message-content.phase-answer div.custom-qwen-markdown > div.qwen-markdown',
+    'div.qwen-chat-message-assistant div.response-message-content.phase-answer',
+    'div.response-message-content.phase-answer',
+  ] as const,
+  assistantTurnContainerFromMessage: [
+    'xpath=ancestor-or-self::*[contains(concat(" ", normalize-space(@class), " "), " qwen-chat-message-assistant ")][1]',
+    'xpath=ancestor-or-self::*[contains(concat(" ", normalize-space(@class), " "), " qwen-chat-message ")][1]',
+  ] as const,
+  assistantTurnCompletionAction: [
+    'div.response-message-footer-actions button[aria-label="Copy"].qwen-chat-package-comp-new-action-control-container-copy',
+    'button[aria-label="Copy"].qwen-chat-package-comp-new-action-control-container-copy',
+    'div.response-message-footer-actions button[aria-label="Copy"]',
+  ] as const,
+  toolConversationUserMessages: [
+    'div.qwen-chat-message.qwen-chat-message-user div.chat-user-message-container p.user-message-content',
+    'div.qwen-chat-message.qwen-chat-message-user p.user-message-content',
+    'div.chat-user-message-container',
+  ] as const,
+  newChat: [
+    'div.new-chat[role="button"][aria-label="New Chat"]',
+    'button[aria-label="New Chat"]',
+    '[role="button"][aria-label="New Chat"]',
+  ] as const,
+  currentConversationMenu: [
+    'header button[aria-label="More"]',
+    'button[aria-label="More"]',
+  ] as const,
+  deleteCurrentConversation: [
+    'div[role="menuitem"].qwen-chat-v2-dropdown-menu-item-danger',
+    '[role="menuitem"]:has-text("Delete")',
+  ] as const,
+  confirmDeleteConversation: [
+    'div.chat-item-delete-confirm button.qwen-chat-v2-btn-danger',
+    '[role="dialog"] button:has-text("Delete")',
+  ] as const,
+  retryButton: [
+    'div.response-message-footer-actions button[aria-label="Regenerate"]',
+    'button[aria-label="Regenerate"]',
+  ] as const,
+  loginLink: [
+    'a[href*="/auth"]',
+    'button:has-text("Sign in")',
+    'button:has-text("Log in")',
+    'button:has-text("Đăng nhập")',
+  ] as const,
+  // Guest sessions still render `.message-input-textarea`, so login readiness must
+  // verify the authenticated profile chip explicitly.
+  signedInMarkers: [
+    '.user-menu-container > button.user-menu-btn',
+    'img.user-img[alt="User profile"]',
+    'div.user-menu-btn-text',
+    'span.member-tier-badge',
+  ] as const,
+  modelPicker: {
+    trigger: [
+      'div.wms-trigger[role="button"][aria-label="Select Model"]',
+      'div.wms-trigger[aria-label="Select Model"]',
+    ],
+    currentLabel: [
+      'div.wms-trigger[role="button"][aria-label="Select Model"] .wms-trigger__text',
+      'div.wms-trigger .wms-trigger__text',
+    ],
+    options: [
+      'div.wms-list[role="listbox"][aria-label="Models"] div.wms-list__item[role="option"]',
+      'div.wms-list[role="listbox"] div.wms-list__item[role="option"]',
+    ],
+  },
+  conversationIdInUrl: true,
 });

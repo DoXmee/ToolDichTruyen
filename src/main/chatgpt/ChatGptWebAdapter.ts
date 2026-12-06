@@ -25,6 +25,7 @@ import {
   appendOwnershipMetadata,
   containsOwnershipHash,
   createOwnershipMarker,
+  extractOwnershipMarkers,
   ownershipMarkerHash,
 } from "./ownershipMarker.js";
 import {
@@ -32,6 +33,7 @@ import {
   DEEPSEEK_SELECTORS,
   GEMINI_SELECTORS,
   KIMI_SELECTORS,
+  QWEN_SELECTORS,
   type ChatWebSelectors,
   type ChatWebModelPicker,
 } from "./selectors.js";
@@ -42,6 +44,18 @@ import {
   normalizeModelChipText,
   type GeminiModelDriver,
 } from "./geminiModel.js";
+import {
+  chooseNewestQwenFlagshipModel,
+  classifyQwenLimitText,
+  ensureNewestQwenFlagshipModel,
+  extractQwenLimitedModelName,
+  normalizeQwenModelKey,
+  QwenModelExhaustedFallbackError,
+  QwenQuotaExceededError,
+  QwenRateLimitError,
+  type QwenModelDriver,
+} from "./qwenModel.js";
+export { QwenQuotaExceededError, QwenRateLimitError };
 
 export type ChatGptWebStatus =
   | "closed"
@@ -60,6 +74,7 @@ export interface SendMessageOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   reasoning?: boolean;
+  onNotice?: (message: string, tone?: "info" | "warning") => void;
 }
 
 export class ChatGptGenerationStopError extends Error {
@@ -83,6 +98,29 @@ export class ChatGptFreshChatRecoveryError extends Error {
   public constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "ChatGptFreshChatRecoveryError";
+  }
+}
+
+/** ChatGPT rejected the message because it exceeded the web input length/token limit. */
+export class ChatGptMessageTooLongError extends Error {
+  public readonly safeForFreshChatRecovery = true;
+  public readonly promptCharacters?: number;
+
+  public constructor(message: string, options?: ErrorOptions & { promptCharacters?: number }) {
+    super(message, options);
+    this.name = "ChatGptMessageTooLongError";
+    this.promptCharacters = options?.promptCharacters;
+  }
+}
+
+/** ChatGPT reported an account plan, message cap, or rate-limit banner. */
+export class ChatGptUsageLimitError extends Error {
+  public readonly notice: string;
+
+  public constructor(notice: string, options?: ErrorOptions) {
+    super(notice, options);
+    this.name = "ChatGptUsageLimitError";
+    this.notice = notice;
   }
 }
 
@@ -142,6 +180,7 @@ export class ChatGptConversationCleanupUnavailableError extends Error {
  * never replays a translation prompt.
  */
 const MAX_TOOL_CONVERSATION_CLEANUP_ATTEMPTS = 2;
+const SPA_TAB_REPLACE_INTERVAL = 3;
 // Kimi renders the anonymous composer before its login controls finish
 // hydrating. Without this short confirmation window, a signed-out page can be
 // reported as ready and fail only when the runner creates its first chat.
@@ -177,6 +216,8 @@ const DEEPSEEK_TRANSIENT_ERROR_SELECTORS = [
 ] as const;
 const DEEPSEEK_INITIAL_RESPONSE_TIMEOUT_MS = 3 * 60_000;
 const DEEPSEEK_RESPONSE_IDLE_TIMEOUT_MS = 3 * 60_000;
+const QWEN_INITIAL_RESPONSE_TIMEOUT_MS = 3 * 60_000;
+const QWEN_RESPONSE_IDLE_TIMEOUT_MS = 2 * 60_000;
 const CHATGPT_INITIAL_RESPONSE_TIMEOUT_MS = 180_000;
 const CHATGPT_RESPONSE_IDLE_TIMEOUT_MS = 90_000;
 
@@ -307,7 +348,7 @@ function conversationFromUrl(
       ? /^\/(?:a\/)?chat\/s\/([a-zA-Z0-9_-]{8,128})\/?$/u
       : provider === "gemini"
         ? /^\/(?:app|chat)\/([a-zA-Z0-9_-]{8,128})\/?$/u
-      : /^\/c\/([a-zA-Z0-9_-]{8,128})\/?$/u;
+        : /^\/c\/([a-zA-Z0-9_-]{8,128})\/?$/u;
   const match = pattern.exec(parsed.pathname);
   const id = match?.[1];
   if (!id) return undefined;
@@ -581,10 +622,12 @@ function maximumResponseTimeoutMs(provider: AiProvider): number {
   if (provider === "deepseek") return 30 * 60_000;
   if (provider === "gemini") return 25 * 60_000;
   if (provider === "kimi") return 20 * 60_000;
+  if (provider === "qwen") return 15 * 60_000;
   return 10 * 60_000;
 }
 
 function providerStateFile(provider: AiProvider): string {
+  if (provider === "qwen") return "qwen-tool-conversation.json";
   if (provider === "kimi") return "kimi-tool-conversation.json";
   if (provider === "deepseek") return "deepseek-tool-conversation.json";
   if (provider === "gemini") return "gemini-tool-conversation.json";
@@ -592,6 +635,7 @@ function providerStateFile(provider: AiProvider): string {
 }
 
 function providerDefaultAccountLabel(provider: AiProvider): string {
+  if (provider === "qwen") return "Qwen AI";
   if (provider === "kimi") return "Kimi AI";
   if (provider === "deepseek") return "DeepSeek AI";
   if (provider === "gemini") return "Tài khoản Google";
@@ -600,7 +644,13 @@ function providerDefaultAccountLabel(provider: AiProvider): string {
 
 function providerStatusMessage(provider: AiProvider, message: string): string {
   if (provider === "chatgpt") return message;
-  const label = provider === "kimi" ? "Kimi AI" : provider === "deepseek" ? "DeepSeek AI" : "Gemini AI";
+  const label = provider === "qwen"
+    ? "Qwen AI"
+    : provider === "kimi"
+      ? "Kimi AI"
+      : provider === "deepseek"
+        ? "DeepSeek AI"
+        : "Gemini AI";
   return message.replaceAll("ChatGPT Web", label).replaceAll("ChatGPT", label);
 }
 
@@ -848,6 +898,9 @@ export class ChatGptWebAdapter {
   private operationInProgress = false;
   private pageCrashed = false;
   private freshConversationRecoveryArmed = false;
+  private conversationsSinceTabReset = 0;
+  private readonly exhaustedQwenModelsByProfileDay = new Map<string, Set<string>>();
+  private activeQwenModelLabel?: string;
   /**
    * DOM virtualization can remove earlier user turns from a long ChatGPT
    * conversation. Once this live browser session has verified a freshly sent
@@ -864,16 +917,18 @@ export class ChatGptWebAdapter {
       : options.manualLoginFactory ?? (options.browserFactory ? undefined : defaultManualLoginFactory);
     this.baseUrl = options.baseUrl ?? "https://chatgpt.com/";
     this.profileDirectory = options.profileDirectory;
-    this.provider = options.provider === "kimi" || options.provider === "deepseek" || options.provider === "gemini"
+    this.provider = options.provider === "qwen" || options.provider === "kimi" || options.provider === "deepseek" || options.provider === "gemini"
       ? options.provider
       : "chatgpt";
-    this.selectors = this.provider === "kimi"
-      ? KIMI_SELECTORS
-      : this.provider === "deepseek"
-        ? DEEPSEEK_SELECTORS
-        : this.provider === "gemini"
-          ? GEMINI_SELECTORS
-          : CHATGPT_SELECTORS;
+    this.selectors = this.provider === "qwen"
+      ? QWEN_SELECTORS
+      : this.provider === "kimi"
+        ? KIMI_SELECTORS
+        : this.provider === "deepseek"
+          ? DEEPSEEK_SELECTORS
+          : this.provider === "gemini"
+            ? GEMINI_SELECTORS
+            : CHATGPT_SELECTORS;
     this.conversationState = options.conversationStateStore === false || (
       options.conversationStateStore === undefined && options.browserFactory !== undefined
     )
@@ -885,9 +940,10 @@ export class ChatGptWebAdapter {
             providerStateFile(this.provider),
           ),
         );
+    const defaultUrlTimeoutMs = (this.provider === "qwen" || this.provider === "chatgpt") ? 25_000 : 15_000;
     this.conversationUrlTimeoutMs = Math.min(
       30_000,
-      Math.max(500, options.conversationUrlTimeoutMs ?? 15_000),
+      Math.max(500, options.conversationUrlTimeoutMs ?? defaultUrlTimeoutMs),
     );
   }
 
@@ -1167,6 +1223,7 @@ export class ChatGptWebAdapter {
 
   private async readAccountIdentityFromPage(page: Page): Promise<{ label: string; email?: string; plan?: string } | undefined> {
     if (this.provider === "chatgpt") return this.readChatGptAccountIdentity(page);
+    if (this.provider === "qwen") return this.readQwenAccountIdentity(page);
     if (this.provider === "kimi") return this.readKimiAccountIdentity(page);
     if (this.provider === "deepseek") return this.readDeepSeekAccountIdentity(page);
     try {
@@ -1188,6 +1245,67 @@ export class ChatGptWebAdapter {
     } catch {
       return undefined;
     }
+  }
+
+  private async readQwenAccountIdentity(page: Page): Promise<{ label: string; email?: string; plan?: string } | undefined> {
+    const apiIdentity = await page.evaluate(async () => {
+      try {
+        const [authRes, creditRes] = await Promise.all([
+          fetch("https://auth.qwen.ai/api/v2/auths/", { credentials: "include" }).catch(() => null),
+          fetch("/api/v2/credits/pricing", { credentials: "include" }).catch(() => null),
+        ]);
+        const authJson = authRes && authRes.ok ? await authRes.json().catch(() => null) : null;
+        const creditJson = creditRes && creditRes.ok ? await creditRes.json().catch(() => null) : null;
+        const user = authJson?.data;
+        const creditUser = creditJson?.data?.user;
+        const name = typeof user?.name === "string" ? user.name.trim() : "";
+        const email = typeof user?.email === "string" ? user.email.trim() : "";
+        const rawPlan = typeof creditUser?.member_type === "string" ? creditUser.member_type.trim() : "";
+        const plan = rawPlan ? rawPlan[0]!.toUpperCase() + rawPlan.slice(1).toLowerCase() : undefined;
+        if (name || email) {
+          return {
+            label: name || email,
+            ...(email ? { email } : {}),
+            ...(plan ? { plan } : {}),
+          };
+        }
+      } catch {}
+      return undefined;
+    }).catch(() => undefined);
+    if (apiIdentity) return apiIdentity;
+
+    const readDomIdentity = async (): Promise<{ label: string; email?: string; plan?: string } | undefined> => page.evaluate(() => {
+      const nameNode = document.querySelector(".user-menu-container .user-menu-btn-text");
+      const tierNode = document.querySelector(".user-menu-container span.member-tier-badge");
+      const emailNode = document.querySelector("div.user-menu-dropdown span.setting-panel-email");
+      const rawName = ((nameNode as HTMLElement | null)?.innerText ?? nameNode?.textContent ?? "").replace(/\s+/gu, " ").trim();
+      const rawTier = ((tierNode as HTMLElement | null)?.innerText ?? tierNode?.textContent ?? "").replace(/\s+/gu, " ").trim();
+      const rawEmail = ((emailNode as HTMLElement | null)?.innerText ?? emailNode?.textContent ?? "").replace(/\s+/gu, " ").trim();
+      const email = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/u.exec(rawEmail)?.[0];
+      const nameOnly = rawTier && rawName.endsWith(rawTier) ? rawName.slice(0, -rawTier.length).trim() : rawName;
+      if (!nameOnly && !email) return undefined;
+      return {
+        label: nameOnly || email || "Qwen AI",
+        ...(email ? { email } : {}),
+        ...(rawTier ? { plan: rawTier } : {}),
+      };
+    }).catch(() => undefined);
+
+    const domDirect = await readDomIdentity();
+    if (domDirect?.email) return domDirect;
+
+    const profileBtn = await firstVisible(page, [
+      ".user-menu-container > button.user-menu-btn",
+      "div.user-menu-btn-text",
+    ]);
+    if (profileBtn) {
+      await profileBtn.click({ timeout: 3_000 }).catch(() => undefined);
+      await delay(350);
+      const fromMenu = await readDomIdentity();
+      await page.keyboard.press("Escape").catch(() => undefined);
+      if (fromMenu) return fromMenu;
+    }
+    return domDirect;
   }
 
   private async readKimiAccountIdentity(page: Page): Promise<{ label: string } | undefined> {
@@ -1678,6 +1796,17 @@ export class ChatGptWebAdapter {
       // over composer detection, otherwise an anonymous page is reported as a
       // connected account and the persisted session is never actually proven.
       if (await firstVisible(page, this.selectors.composer)) {
+        if (this.provider === "qwen") {
+          const hasSignedInProfile = Boolean(await firstVisible(page, this.selectors.signedInMarkers ?? []));
+          if (!hasSignedInProfile) {
+            if (Date.now() < deadline) {
+              await delay(300);
+              continue;
+            }
+            this.setStatus("login-required", "Hãy đăng nhập Qwen AI trong cửa sổ trình duyệt vừa mở.");
+            return this.status();
+          }
+        }
         if (this.provider === "kimi") {
           await delay(KIMI_AUTHENTICATION_STABILIZATION_MS);
           if (await signInRequired()) {
@@ -1723,20 +1852,30 @@ export class ChatGptWebAdapter {
     }
   }
 
-  public async startNewConversation(): Promise<void> {
+  public async startNewConversation(options: { forceTabReplace?: boolean } = {}): Promise<void> {
     this.freshConversationRecoveryArmed = false;
     await this.ensureReady();
     let page = this.requirePage();
     const previousConversation = await this.loadVerifiedToolConversation();
     if (previousConversation) {
       await this.cleanupPreviousToolConversation(page, previousConversation);
+      this.conversationsSinceTabReset += 1;
     }
     const isRealContext = Boolean(
       this.context && typeof (this.context as { route?: unknown }).route === "function",
     );
-    if (previousConversation && isRealContext && this.context && !this.pageCrashed) {
-      // Replacing the SPA tab when rotating conversations forces Blink/Edge to
-      // reclaim accumulated DOM, WASM, and React state memory inside the browser.
+    const shouldReplaceTab = Boolean(
+      previousConversation
+      && isRealContext
+      && this.context
+      && !this.pageCrashed
+      && (options.forceTabReplace || this.conversationsSinceTabReset >= SPA_TAB_REPLACE_INTERVAL),
+    );
+    if (shouldReplaceTab && this.context) {
+      // Periodically replacing the SPA tab forces Blink/Edge to reclaim
+      // accumulated DOM, WASM, and React state memory without tearing down
+      // the tab on every single short V3 turn.
+      this.conversationsSinceTabReset = 0;
       const oldPage = page;
       const optCtx = this.context as OptimizedBrowserContext;
       optCtx.__creatingObserverPage = true;
@@ -1792,7 +1931,9 @@ export class ChatGptWebAdapter {
 
     for (let attempt = 1; attempt <= MAX_TOOL_CONVERSATION_CLEANUP_ATTEMPTS; attempt += 1) {
       try {
-        await this.deleteToolConversation(page, conversation);
+        await this.deleteToolConversation(page, conversation, {
+          allowCurrentPageShortcut: attempt === 1,
+        });
         await this.clearActiveToolConversationPointer();
         return;
       } catch (error) {
@@ -1851,11 +1992,11 @@ export class ChatGptWebAdapter {
     if (this.provider !== "chatgpt") return null;
     return await page
       .evaluate(() => {
+        const userAndEditorSelectors =
+          '[data-message-author-role="user"], [data-user-message-bubble="true"], [data-chatgpt-search-unit-key*="user"], [data-content-search-unit-key*="user"], [class*="user-message"], #prompt-textarea, [contenteditable="true"], textarea';
         const extractNonUserText = (root: Element): string => {
           const clone = root.cloneNode(true) as Element;
-          for (const node of clone.querySelectorAll(
-            '[data-message-author-role="user"], #prompt-textarea, [contenteditable="true"], textarea',
-          )) {
+          for (const node of clone.querySelectorAll(userAndEditorSelectors)) {
             node.remove();
           }
           return (clone.textContent?.trim() || "")
@@ -1863,14 +2004,14 @@ export class ChatGptWebAdapter {
             .trim();
         };
         const elements = document.querySelectorAll(
-          '[role="alert"], [role="alertdialog"], [data-testid*="error"], .text-red-500, div[class*="toast"], div[class*="banner"], [data-testid*="banner"]',
+          '[role="alert"], [role="alertdialog"], [data-testid*="error"], [data-testid*="banner"], .text-red-500, div.toast',
         );
         const limitPattern = /(?:cửa sổ ngữ cảnh (?:này )?đã đầy|ngữ cảnh đã đầy|context window is full|cuộc trò chuyện (?:này )?quá dài|conversation is too long|this conversation is too long|đã đạt giới hạn cuộc trò chuyện|reached the (?:message|conversation) limit|please start a new chat|bắt đầu một cuộc trò chuyện mới để tiếp tục)/iu;
         for (const el of elements) {
           if (
-            el.closest(
-              'nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header, [data-message-author-role="user"], #prompt-textarea, [contenteditable="true"]',
-            )
+            el.closest(`nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header, ${userAndEditorSelectors}`) ||
+            el.querySelector('#prompt-textarea, [contenteditable="true"], textarea') ||
+            (el.textContent?.length ?? 0) > 1500
           ) {
             continue;
           }
@@ -1884,6 +2025,531 @@ export class ChatGptWebAdapter {
       .catch(() => null);
   }
 
+  private async checkChatGptUsageLimit(page: Page): Promise<string | null> {
+    if (this.provider !== "chatgpt") return null;
+    return await page
+      .evaluate(() => {
+        const userAndEditorSelectors =
+          '[data-message-author-role="user"], [data-user-message-bubble="true"], [data-chatgpt-search-unit-key*="user"], [data-content-search-unit-key*="user"], [class*="user-message"], #prompt-textarea, [contenteditable="true"], textarea';
+        const extractNonUserText = (root: Element): string => {
+          const clone = root.cloneNode(true) as Element;
+          for (const node of clone.querySelectorAll(userAndEditorSelectors)) {
+            node.remove();
+          }
+          return (clone.textContent?.trim() || "")
+            .replace(/^(?:Bạn đã nói:|You said:)\s*(?:Bạn\b)?\s*/iu, "")
+            .trim();
+        };
+        const contextPattern = /(?:cửa sổ ngữ cảnh (?:này )?đã đầy|ngữ cảnh đã đầy|context window is full|cuộc trò chuyện (?:này )?quá dài|conversation is too long|this conversation is too long|đã đạt giới hạn cuộc trò chuyện|reached the conversation limit)/iu;
+        const usagePattern = /(?:hết hạn mức|đạt giới hạn|giới hạn (?:tin nhắn|gói miễn phí|sử dụng|yêu cầu)|quá nhiều yêu cầu|you'?ve (?:reached|hit) (?:your |the )?(?:usage |message |free (?:plan )?|gpt-?4o? )?limit|usage limit|message cap|too many requests|rate limit|limit will reset|limit resets|vui lòng thử lại sau|thử lại sau \d+|please try again (?:later|in \d+))/iu;
+        const elements = document.querySelectorAll(
+          '[role="alert"], [role="alertdialog"], [role="dialog"], [data-testid*="error"], [data-testid*="banner"], .text-red-500, div.toast',
+        );
+        for (const el of elements) {
+          if (
+            el.closest(`nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header, ${userAndEditorSelectors}`) ||
+            el.querySelector('#prompt-textarea, [contenteditable="true"], textarea') ||
+            (el.textContent?.length ?? 0) > 1500
+          ) {
+            continue;
+          }
+          const text = extractNonUserText(el);
+          if (!text || contextPattern.test(text)) continue;
+          if (usagePattern.test(text)) {
+            return text.slice(0, 260);
+          }
+        }
+        return null;
+      })
+      .catch(() => null);
+  }
+
+  private async checkChatGptMessageTooLong(page: Page): Promise<string | null> {
+    if (this.provider !== "chatgpt") return null;
+    return await page
+      .evaluate(() => {
+        const userAndEditorSelectors =
+          '[data-message-author-role="user"], [data-user-message-bubble="true"], [data-chatgpt-search-unit-key*="user"], [data-content-search-unit-key*="user"], [class*="user-message"], #prompt-textarea, [contenteditable="true"], textarea';
+        const extractNonUserText = (root: Element): string => {
+          const clone = root.cloneNode(true) as Element;
+          for (const node of clone.querySelectorAll(userAndEditorSelectors)) {
+            node.remove();
+          }
+          return (clone.textContent?.trim() || "")
+            .replace(/^(?:Bạn đã nói:|You said:)\s*(?:Bạn\b)?\s*/iu, "")
+            .trim();
+        };
+        const contextPattern = /(?:cửa sổ ngữ cảnh (?:này )?đã đầy|ngữ cảnh đã đầy|context window is full|cuộc trò chuyện (?:này )?quá dài|conversation is too long|this conversation is too long|đã đạt giới hạn cuộc trò chuyện|reached the conversation limit)/iu;
+        const tooLongPattern = /(?:tin nhắn (?:bạn gửi |này )?quá dài|vui lòng chỉnh sửa và gửi lại|message (?:you submitted |you sent )?(?:is|was) too long|submit something shorter|shorten (?:the |your )?message|maximum (?:message )?length|payload too large)/iu;
+        const elements = document.querySelectorAll(
+          '[role="alert"], [role="alertdialog"], [role="dialog"], [data-testid*="error"], [data-testid*="banner"], .text-red-500, div.toast',
+        );
+        for (const el of elements) {
+          if (
+            el.closest(`nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header, ${userAndEditorSelectors}`) ||
+            el.querySelector('#prompt-textarea, [contenteditable="true"], textarea') ||
+            (el.textContent?.length ?? 0) > 1500
+          ) {
+            continue;
+          }
+          const text = extractNonUserText(el);
+          if (!text || contextPattern.test(text)) continue;
+          if (tooLongPattern.test(text)) {
+            return text.slice(0, 260);
+          }
+        }
+        return null;
+      })
+      .catch(() => null);
+  }
+
+  private async dismissBenignChatGptDialogs(page: Page): Promise<boolean> {
+    if (this.provider !== "chatgpt") return false;
+    const dismissed = await page
+      .evaluate(() => {
+        const dismissLabel = /^(?:để sau|maybe later|not now|no thanks|không,\s*cảm ơn|got it|đã hiểu|close|đóng|dismiss|bỏ qua|stay logged out|duy trì đăng xuất)$/iu;
+        const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
+        for (const dialog of dialogs) {
+          const buttons = dialog.querySelectorAll("button");
+          for (const btn of buttons) {
+            const label = (btn.getAttribute("aria-label") || btn.textContent || "").trim();
+            if (!label || !dismissLabel.test(label)) continue;
+            const rect = btn.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            (btn as HTMLButtonElement).click();
+            return true;
+          }
+        }
+        return false;
+      })
+      .catch(() => false);
+    if (dismissed) {
+      await delay(150).catch(() => undefined);
+    }
+    return dismissed;
+  }
+
+  private async readComposerText(composer: Locator): Promise<string> {
+    const raw =
+      this.provider === "qwen"
+        ? ((await composer.inputValue?.().catch(() => "")) ?? "")
+        : ((await composer.innerText().catch(() => "")) ?? "");
+    return raw.trim();
+  }
+
+  private async pruneStaleChatGptDrafts(page: Page): Promise<void> {
+    if (this.provider !== "chatgpt") return;
+    await page
+      .evaluate(() => {
+        try {
+          const raw = window.localStorage.getItem("oai/apps/conversationDrafts");
+          if (raw) {
+            const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+            if (parsed && typeof parsed === "object") {
+              if (Array.isArray(parsed.drafts)) {
+                const filtered = parsed.drafts.filter(
+                  (d) => !JSON.stringify(d ?? "").includes("TDTOWN_"),
+                );
+                if (filtered.length !== parsed.drafts.length) {
+                  if (filtered.length === 0) {
+                    window.localStorage.removeItem("oai/apps/conversationDrafts");
+                  } else {
+                    window.localStorage.setItem(
+                      "oai/apps/conversationDrafts",
+                      JSON.stringify({ ...parsed, drafts: filtered }),
+                    );
+                  }
+                }
+              } else {
+                let changed = false;
+                const next: Record<string, unknown> = {};
+                for (const [k, v] of Object.entries(parsed)) {
+                  if (JSON.stringify(v ?? "").includes("TDTOWN_")) {
+                    changed = true;
+                  } else {
+                    next[k] = v;
+                  }
+                }
+                if (changed) {
+                  if (Object.keys(next).length === 0) {
+                    window.localStorage.removeItem("oai/apps/conversationDrafts");
+                  } else {
+                    window.localStorage.setItem("oai/apps/conversationDrafts", JSON.stringify(next));
+                  }
+                }
+              }
+            }
+          }
+        } catch {}
+        const editor = document.querySelector('div[contenteditable="true"].ProseMirror, #prompt-textarea');
+        const isEditable =
+          editor instanceof HTMLElement &&
+          (editor.isContentEditable || editor.getAttribute("contenteditable") === "true");
+        if (isEditable && ((editor.innerText || editor.textContent || "").includes("TDTOWN_"))) {
+          editor.focus();
+          if (typeof document.execCommand === "function") {
+            document.execCommand("selectAll", false);
+            document.execCommand("delete", false);
+          }
+          editor.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * When ChatGPT collapses a large paste into a text/file attachment tile,
+   * click "Hiện trong ô văn bản" / "Show in text box" so the full prompt and its
+   * ownership marker live directly inside the composer textbox.
+   */
+  private async expandChatGptPastedTextChipIfPresent(page: Page): Promise<boolean> {
+    if (this.provider !== "chatgpt") return false;
+    const expandActionSelectors = [
+      'main form button:has-text("Hiện trong ô văn bản")',
+      'main form button:has-text("Show in text box")',
+      'form button:has-text("Hiện trong ô văn bản")',
+      'form button:has-text("Show in text box")',
+      '[role="menu"] [role="menuitem"]:has-text("Hiện trong ô văn bản")',
+      '[role="menu"] [role="menuitem"]:has-text("Show in text box")',
+      '[role="menu"] button:has-text("Hiện trong ô văn bản")',
+      '[role="menu"] button:has-text("Show in text box")',
+    ] as const;
+    const tryClickExpandAction = async (): Promise<boolean> => {
+      for (const selector of expandActionSelectors) {
+        const locator = page.locator(selector);
+        const count = await locator.count().catch(() => 0);
+        for (let i = 0; i < count; i += 1) {
+          const candidate = locator.nth(i);
+          if (await candidate.isVisible().catch(() => false)) {
+            await candidate.click({ timeout: 2_500 }).catch(() => undefined);
+            await delay(300);
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    if (await tryClickExpandAction()) return true;
+
+    const attachmentTriggerSelectors = [
+      'main form [data-testid*="attachment" i] button',
+      'main form [data-testid*="file" i] button',
+      'main form [data-testid*="pasted" i] button',
+      'main form button:has-text("văn bản")',
+      'main form button:has-text("pasted")',
+      'main form button:has-text(".txt")',
+      'main form button[aria-haspopup="menu"]',
+    ] as const;
+    const excludedButtonPattern =
+      /^(?:thêm tệp|attach|add files|mở rộng|expand|suy luận|reason|chép lời|dictat|voice|thoại|gửi|send|dừng|stop|tìm kiếm|search|xóa|remove|đóng|close)/iu;
+
+    for (const triggerSelector of attachmentTriggerSelectors) {
+      const triggers = page.locator(triggerSelector);
+      const count = Math.min(await triggers.count().catch(() => 0), 6);
+      for (let i = 0; i < count; i += 1) {
+        const candidate = triggers.nth(i);
+        if (!(await candidate.isVisible().catch(() => false))) continue;
+        const label = (
+          (await candidate.getAttribute("aria-label").catch(() => null)) ||
+          (await candidate.innerText().catch(() => "")) ||
+          ""
+        )
+          .replace(/\s+/gu, " ")
+          .trim();
+        if (label && excludedButtonPattern.test(label)) continue;
+        await candidate.click({ timeout: 2_000 }).catch(() => undefined);
+        await delay(200);
+        if (await tryClickExpandAction()) return true;
+      }
+    }
+    return false;
+  }
+
+  private async fillComposerSafely(
+    page: Page,
+    composer: Locator,
+    submittedMessage: string,
+    signal?: AbortSignal,
+    requiredMarker?: string,
+  ): Promise<void> {
+    if (this.provider === "chatgpt") {
+      await this.pruneStaleChatGptDrafts(page);
+    }
+    // A transient sidebar, tooltip or onboarding layer can intercept pointer
+    // events while the editor itself remains fillable. Clicking is only a
+    // focus convenience, so do not let that prevent the direct fill attempt.
+    await composer.click({ timeout: 5_000 }).catch(() => undefined);
+    throwIfAborted(signal);
+
+    const expectedTrimmed = submittedMessage.trim();
+    const expectedMinLength =
+      expectedTrimmed.length <= 20
+        ? expectedTrimmed.length
+        : Math.min(80, Math.floor(expectedTrimmed.length * 0.8));
+    const expectedMaxLength = Math.max(Math.ceil(expectedTrimmed.length * 1.35) + 200, 400);
+    const hasExactExpectedContent = (text: string): boolean => {
+      if (text.length < expectedMinLength || text.length > expectedMaxLength) return false;
+      if (requiredMarker) {
+        const markers = extractOwnershipMarkers(text);
+        if (markers.length !== 1 || markers[0] !== requiredMarker) return false;
+      }
+      return true;
+    };
+    const assertComposerReady = async (phase: string): Promise<void> => {
+      let currentText = await this.readComposerText(composer);
+      if (currentText.length === 0) {
+        if (await this.expandChatGptPastedTextChipIfPresent(page)) {
+          currentText = await this.readComposerText(composer);
+        }
+        if (currentText.length === 0) return;
+      }
+      if (currentText.length < expectedMinLength && (await this.expandChatGptPastedTextChipIfPresent(page))) {
+        currentText = await this.readComposerText(composer);
+      }
+      if (currentText.length > expectedMaxLength) {
+        throw new Error(`Composer retained stale draft after ${phase} (${currentText.length} chars).`);
+      }
+      if (requiredMarker) {
+        const markers = extractOwnershipMarkers(currentText);
+        if (markers.length !== 1 || markers[0] !== requiredMarker) {
+          throw new Error(`Composer marker mismatch after ${phase} (${markers.join(",") || "none"}).`);
+        }
+      }
+    };
+
+    const preferInsertTextFirst = this.provider === "chatgpt" && submittedMessage.length >= 8_000;
+
+    try {
+      let fastInserted = false;
+      if (typeof composer.evaluate === "function") {
+        fastInserted = await composer
+          .evaluate(
+            (
+              el: HTMLElement,
+              payload: {
+                text: string;
+                minLength: number;
+                maxLength: number;
+                marker?: string;
+                preferInsertTextFirst?: boolean;
+              },
+            ) => {
+              if (!el.isContentEditable) return false;
+
+              const clearAll = () => {
+                el.focus();
+                const sel = window.getSelection();
+                if (sel) {
+                  const range = document.createRange();
+                  range.selectNodeContents(el);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                }
+                document.execCommand("selectAll", false);
+                document.execCommand("delete", false);
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+              };
+
+              const isReadyInComposer = () => {
+                const text = (el.innerText || "").trim();
+                if (text.length < payload.minLength || text.length > payload.maxLength) return false;
+                if (payload.marker) {
+                  if (!text.includes(payload.marker)) return false;
+                  const markers = text.match(/\bTDTOWN_[a-f0-9]{32}\b/gu) || [];
+                  if (markers.length !== 1 || markers[0] !== payload.marker) return false;
+                }
+                return true;
+              };
+
+              const tryInsertText = () => {
+                clearAll();
+                const inserted = document.execCommand("insertText", false, payload.text);
+                if (!inserted || !isReadyInComposer()) return false;
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+                return true;
+              };
+
+              const tryClipboardPaste = () => {
+                clearAll();
+                try {
+                  const dataTransfer = new DataTransfer();
+                  dataTransfer.setData("text/plain", payload.text);
+                  const pasteEvent = new ClipboardEvent("paste", {
+                    bubbles: true,
+                    cancelable: true,
+                    clipboardData: dataTransfer,
+                  });
+                  el.dispatchEvent(pasteEvent);
+                  if (pasteEvent.defaultPrevented && isReadyInComposer()) {
+                    return true;
+                  }
+                } catch {
+                  // Trình duyệt hoặc editor không hỗ trợ paste tổng hợp
+                }
+                return false;
+              };
+
+              if (payload.preferInsertTextFirst) {
+                return tryInsertText() || tryClipboardPaste();
+              }
+              return tryClipboardPaste() || tryInsertText();
+            },
+            {
+              text: submittedMessage,
+              minLength: expectedMinLength,
+              maxLength: expectedMaxLength,
+              marker: requiredMarker,
+              preferInsertTextFirst,
+            },
+          )
+          .catch(() => false);
+      }
+
+      if (!fastInserted && (await this.expandChatGptPastedTextChipIfPresent(page))) {
+        const afterChipText = await this.readComposerText(composer);
+        if (hasExactExpectedContent(afterChipText)) {
+          fastInserted = true;
+        }
+      }
+
+      if (!fastInserted) {
+        const preExisting = await this.readComposerText(composer);
+        if (preExisting.length > 0 && typeof composer.evaluate === "function") {
+          await composer
+            .evaluate((el: HTMLElement) => {
+              if (!el.isContentEditable) return;
+              el.focus();
+              document.execCommand("selectAll", false);
+              document.execCommand("delete", false);
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+            })
+            .catch(() => false);
+        }
+        await composer.fill(submittedMessage, { timeout: 10_000 });
+        await assertComposerReady("fill");
+      }
+    } catch {
+      throwIfAborted(signal);
+      await this.dismissBenignChatGptDialogs(page).catch(() => false);
+      if (typeof composer.evaluate === "function") {
+        await composer
+          .evaluate((el: HTMLElement) => {
+            if (!el.isContentEditable) return;
+            el.focus();
+            document.execCommand("selectAll", false);
+            document.execCommand("delete", false);
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+          })
+          .catch(() => false);
+      }
+      await composer.click({ timeout: 2_000 }).catch(() => undefined);
+      await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+      await page.keyboard.press("Backspace").catch(() => undefined);
+      await page.keyboard.insertText(submittedMessage);
+      await assertComposerReady("keyboard fallback");
+    }
+  }
+
+  private async waitForEnabledSendButton(
+    page: Page,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    failedProviderResponses: readonly string[],
+  ): Promise<Locator | null> {
+    const excludedAriaLabel =
+      /^(?:chép lời|dictat|voice|thoại|thêm tệp|attach|add files|mở rộng|expand|suy luận|reason|dừng|stop|record|ghi âm)/iu;
+    const isUsableSendButton = async (candidate: Locator): Promise<boolean> => {
+      if (!(await candidate.isVisible().catch(() => false))) return false;
+      const ariaLabel =
+        typeof candidate.getAttribute === "function"
+          ? ((await candidate.getAttribute("aria-label").catch(() => null)) ?? "").trim()
+          : "";
+      if (ariaLabel && excludedAriaLabel.test(ariaLabel)) return false;
+      const ariaDisabled =
+        typeof candidate.getAttribute === "function"
+          ? ((await candidate.getAttribute("aria-disabled").catch(() => null)) ?? "").trim().toLowerCase()
+          : "";
+      if (ariaDisabled === "true") return false;
+      return await candidate.isEnabled().catch(() => false);
+    };
+
+    const deadline = Date.now() + timeoutMs;
+
+    while (true) {
+      throwIfAborted(signal);
+      if (failedProviderResponses.length > 0) return null;
+
+      for (const selector of this.selectors.sendButton) {
+        const locator = page.locator(selector);
+        if (typeof locator.count === "function" && typeof locator.nth === "function") {
+          const total = Math.min(await locator.count().catch(() => 0), 5);
+          for (let idx = 0; idx < total; idx += 1) {
+            const candidate = locator.nth(idx);
+            if (await isUsableSendButton(candidate)) return candidate;
+          }
+        } else if (typeof locator.first === "function") {
+          const candidate = locator.first();
+          if (await isUsableSendButton(candidate)) return candidate;
+        }
+      }
+
+      if (Date.now() >= deadline) return null;
+      await delay(150, signal);
+    }
+  }
+
+  private async diagnoseStalledComposer(page: Page): Promise<string> {
+    if (this.provider !== "chatgpt") return "";
+    return await page
+      .evaluate(() => {
+        const parts: string[] = [];
+        const alerts = Array.from(
+          document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], .text-red-500'),
+        )
+          .filter(
+            (el) =>
+              !el.closest('nav, [data-testid*="sidebar"], header, [contenteditable="true"]') &&
+              !el.querySelector('#prompt-textarea, [contenteditable="true"], textarea') &&
+              (el.textContent?.length ?? 0) <= 1500,
+          )
+          .map((el) => (el.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 2);
+        if (alerts.length > 0) {
+          parts.push(`cảnh báo="${alerts.join(" | ").slice(0, 140)}"`);
+        }
+        const buttons = Array.from(
+          document.querySelectorAll('main form button, [data-composer-markdown] ~ * button, form button, button[type="submit"]'),
+        )
+          .filter((btn) => {
+            if (btn.closest('nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header')) return false;
+            const rect = btn.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          })
+          .slice(0, 6)
+          .map((btn) => {
+            const label = (btn.getAttribute("aria-label") || btn.textContent || btn.getAttribute("data-testid") || "btn")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 24);
+            const isBtnDisabled = (btn as HTMLButtonElement).disabled;
+            const isAriaDisabled = btn.getAttribute("aria-disabled") === "true";
+            const stateSuffix = isBtnDisabled ? ":disabled" : isAriaDisabled ? ":aria-disabled" : "";
+            return `${label}${stateSuffix}`;
+          });
+        if (buttons.length > 0) {
+          parts.push(`nút=[${buttons.join(", ")}]`);
+        }
+        const composerEl = document.querySelector('div[contenteditable="true"].ProseMirror, #prompt-textarea');
+        if (composerEl instanceof HTMLElement) {
+          parts.push(`composerLen=${(composerEl.innerText || "").trim().length}`);
+        }
+        return parts.join("; ");
+      })
+      .catch(() => "");
+  }
+
   private async checkChatGptSafetyRefusal(page: Page): Promise<string | null> {
     if (this.provider !== "chatgpt") return null;
     return await page
@@ -1891,7 +2557,7 @@ export class ChatGptWebAdapter {
         const extractRefusalText = (root: Element, pattern: RegExp): string | null => {
           const clone = root.cloneNode(true) as Element;
           for (const node of clone.querySelectorAll(
-            '[data-message-author-role="user"], #prompt-textarea, [contenteditable="true"], textarea',
+            '[data-message-author-role="user"], [data-user-message-bubble="true"], [data-chatgpt-search-unit-key*="user"], [data-content-search-unit-key*="user"], [class*="user-message"], #prompt-textarea, [contenteditable="true"], textarea',
           )) {
             node.remove();
           }
@@ -1913,14 +2579,16 @@ export class ChatGptWebAdapter {
           return bestMatch;
         };
         const elements = document.querySelectorAll(
-          '[role="alert"], [role="alertdialog"], [data-testid*="error"], .text-red-500, div[class*="toast"], div[class*="banner"], [data-testid*="banner"], div[class*="bg-red"], div[class*="border-red"]',
+          '[role="alert"], [role="alertdialog"], [data-testid*="error"], .text-red-500, [data-testid*="banner"], div.toast, div[class*="bg-red"], div[class*="border-red"]',
         );
         const safetyPattern = /(?:lý do an toàn|cuộc trò chuyện nhạy cảm|cuộc hội thoại nhạy cảm|safety reasons|sensitive conversations|violate our usage policies|content policy|không thể hiển thị nội dung này)/iu;
         for (const el of elements) {
           if (
             el.closest(
-              'nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header, [data-message-author-role="user"], #prompt-textarea, [contenteditable="true"]',
-            )
+              'nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header, [data-message-author-role="user"], [data-user-message-bubble="true"], [data-chatgpt-search-unit-key*="user"], #prompt-textarea, [contenteditable="true"]',
+            ) ||
+            el.querySelector('#prompt-textarea, [contenteditable="true"], textarea') ||
+            (el.textContent?.length ?? 0) > 1500
           ) {
             continue;
           }
@@ -1935,6 +2603,33 @@ export class ChatGptWebAdapter {
   }
 
   public async sendAndWait(message: string, options: SendMessageOptions = {}): Promise<string> {
+    const maxModelFallbacks = this.provider === "qwen" ? 6 : 0;
+    for (let fallbackAttempt = 0; fallbackAttempt <= maxModelFallbacks; fallbackAttempt += 1) {
+      try {
+        return await this.executeSendAndWaitOnce(message, options);
+      } catch (error) {
+        if (
+          error instanceof QwenModelExhaustedFallbackError
+          && this.provider === "qwen"
+          && fallbackAttempt < maxModelFallbacks
+          && !options.signal?.aborted
+        ) {
+          const notice = `Model ${error.limitedModel} của Qwen AI đã hết hạn mức hôm nay. Tự động hạ xuống model miễn phí còn hạn mức tiếp theo trong chat mới...`;
+          console.warn(`[Qwen] ${notice}`);
+          this.setStatus("busy", notice);
+          options.onNotice?.(notice, "warning");
+          await this.startNewConversation();
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new QwenQuotaExceededError(
+      "Tất cả các model của Qwen AI đều đã hết hạn mức hôm nay. Hãy đổi tài khoản hoặc AI khác.",
+    );
+  }
+
+  private async executeSendAndWaitOnce(message: string, options: SendMessageOptions = {}): Promise<string> {
     if (this.operationInProgress) throw new Error("ChatGPT đang xử lý một yêu cầu khác.");
     if (typeof message !== "string" || message.trim().length === 0) {
       throw new TypeError("Nội dung gửi ChatGPT không được để trống.");
@@ -1945,8 +2640,16 @@ export class ChatGptWebAdapter {
     await this.ensureReady();
     throwIfAborted(options.signal);
     const page = this.requirePage();
-    await this.ensurePreferredModel(page);
+    if (this.provider !== "qwen") {
+      await this.ensurePreferredModel(page);
+    }
     const activeConversation = await this.prepareToolConversationForSend(page);
+    if (this.provider === "qwen") {
+      // Returning to https://chat.qwen.ai/ resets Qwen's model picker to Qwen3.7-Plus
+      // and enables Tools/Thinking defaults; re-apply after conversation root check.
+      await this.ensurePreferredModel(page);
+      await this.setReasoning(options.reasoning ?? false).catch(() => false);
+    }
     if (this.provider === "kimi") await this.ensureKimiStandardThinkingEffort(page);
     if (this.provider === "chatgpt" && options.reasoning !== undefined) {
       await this.setReasoning(options.reasoning).catch(() => false);
@@ -1975,21 +2678,36 @@ export class ChatGptWebAdapter {
     let messageSubmitted = false;
     const failedProviderResponses: string[] = [];
     const onProviderResponse = (response: Response): void => {
-      if (this.provider === "chatgpt" || response.status() < 400) return;
+      if (!response || typeof response.status !== "function" || response.status() < 400) return;
       try {
         const url = new URL(response.url());
-        const expectedHosts = this.provider === "kimi"
-          ? ["kimi.com", "kimi.ai"]
-          : this.provider === "gemini"
-            ? ["gemini.google.com"]
-            : ["deepseek.com"];
+        if (this.provider === "chatgpt") {
+          const isChatGptHost = url.hostname.endsWith("chatgpt.com") || url.hostname.endsWith("chat.openai.com");
+          if (!isChatGptHost) return;
+          const isCriticalEndpoint =
+            /\/backend-api\/(?:f\/)?conversation/iu.test(url.pathname) ||
+            /\/backend-api\/sentinel/iu.test(url.pathname) ||
+            /\/cdn-cgi\/challenge/iu.test(url.pathname);
+          if (!isCriticalEndpoint) return;
+          failedProviderResponses.push(`${response.status()} ${url.pathname}`);
+          return;
+        }
+        const expectedHosts = this.provider === "qwen"
+          ? ["qwen.ai", "qwen.com"]
+          : this.provider === "kimi"
+            ? ["kimi.com", "kimi.ai"]
+            : this.provider === "gemini"
+              ? ["gemini.google.com"]
+              : ["deepseek.com"];
         if (!expectedHosts.some((host) => url.hostname.endsWith(host))) return;
         failedProviderResponses.push(`${response.status()} ${url.pathname}`);
       } catch {
-        failedProviderResponses.push(String(response.status()));
+        if (this.provider !== "chatgpt") {
+          failedProviderResponses.push(String(response.status()));
+        }
       }
     };
-    if (this.provider !== "chatgpt") page.on("response", onProviderResponse);
+    if (typeof page.on === "function") page.on("response", onProviderResponse);
 
     try {
       throwIfAborted(options.signal);
@@ -2003,69 +2721,123 @@ export class ChatGptWebAdapter {
           `ChatGPT hiển thị thông báo: "${contextLimitBefore.slice(0, 200)}"`,
         );
       }
-      const composer = await firstVisible(page, this.selectors.composer);
-      if (!composer) throw new Error("Không tìm thấy ô nhập ChatGPT. Giao diện web có thể đã thay đổi.");
-      // A transient sidebar, tooltip or onboarding layer can intercept pointer
-      // events while the editor itself remains fillable. Clicking is only a
-      // focus convenience, so do not let that prevent the direct fill attempt.
-      await composer.click({ timeout: 5_000 }).catch(() => undefined);
-      throwIfAborted(options.signal);
-      try {
-        let fastInserted = false;
-        if (typeof composer.evaluate === "function") {
-          fastInserted = await composer.evaluate((el: HTMLElement, text: string) => {
-            el.focus();
-            const sel = window.getSelection();
-            if (sel) {
-              const range = document.createRange();
-              range.selectNodeContents(el);
-              sel.removeAllRanges();
-              sel.addRange(range);
-            }
-            return document.execCommand("insertText", false, text);
-          }, submittedMessage).catch(() => false);
-        }
-
-        if (!fastInserted) {
-          await composer.fill(submittedMessage, { timeout: 3_000 });
-        }
-      } catch {
-        throwIfAborted(options.signal);
-        await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-        await page.keyboard.insertText(submittedMessage);
+      const usageLimitBefore = await this.checkChatGptUsageLimit(page);
+      if (usageLimitBefore) {
+        throw new ChatGptUsageLimitError(
+          `ChatGPT đã hết hạn mức sử dụng hiện tại: "${usageLimitBefore.slice(0, 200)}"`,
+        );
       }
+      let composer = await firstVisible(page, this.selectors.composer);
+      if (!composer && this.provider === "chatgpt") {
+        await this.dismissBenignChatGptDialogs(page).catch(() => false);
+        composer = await firstVisible(page, this.selectors.composer);
+      }
+      if (!composer) throw new Error("Không tìm thấy ô nhập ChatGPT. Giao diện web có thể đã thay đổi.");
+
+      await this.fillComposerSafely(page, composer, submittedMessage, options.signal, ownershipMarker);
 
       throwIfAborted(options.signal);
       this.assertSafeSendDestination(page, activeConversation);
-      const sendButton = await firstVisible(page, this.selectors.sendButton);
+      // Chờ động nút Gửi xuất hiện & kích hoạt sau khi ProseMirror/React xử lý prompt dài
+      const sendButton = await this.waitForEnabledSendButton(page, 10_000, options.signal, failedProviderResponses);
       if (sendButton) {
-        // Wait up to 10s for React and ProseMirror to tokenize large prompts and enable the submit button
-        const enabledDeadline = Date.now() + 10_000;
-        let isEnabled = await sendButton.isEnabled().catch(() => false);
-        while (!isEnabled && Date.now() < enabledDeadline) {
-          await delay(100, options.signal);
-          isEnabled = await sendButton.isEnabled().catch(() => false);
-        }
-        if (isEnabled) {
-          messageSubmitted = await this.clickAtSafeSendDestination(sendButton, activeConversation)
-            .then(() => true, () => false);
-        }
+        messageSubmitted = await this.clickAtSafeSendDestination(sendButton, activeConversation)
+          .then(() => true, () => false);
       }
       if (!messageSubmitted) {
         throwIfAborted(options.signal);
+        if (this.provider === "chatgpt") {
+          await this.dismissBenignChatGptDialogs(page).catch(() => false);
+        }
         this.assertSafeSendDestination(page, activeConversation);
         await composer.press("Enter");
         messageSubmitted = true;
       }
-      if (messageSubmitted && this.provider === "chatgpt") {
+      if (messageSubmitted && (this.provider === "chatgpt" || this.provider === "qwen")) {
         await delay(300, options.signal);
-        const composerText = (await composer.innerText().catch(() => "")).trim();
+        const composerText = await this.readComposerText(composer);
         const stopBtn = await firstVisible(page, this.selectors.stopButton);
-        if (!stopBtn && composerText.length >= Math.min(100, submittedMessage.length * 0.8)) {
+        const minExpectedLength = Math.min(100, submittedMessage.length * 0.8);
+        if (!stopBtn && composerText.length >= minExpectedLength && failedProviderResponses.length === 0) {
+          await page.keyboard.press("Escape").catch(() => undefined);
+          if (this.provider === "chatgpt") {
+            await this.dismissBenignChatGptDialogs(page).catch(() => false);
+          }
           await composer.click({ timeout: 1000 }).catch(() => undefined);
           await composer.press("Enter").catch(() => undefined);
-          if (sendButton && (await sendButton.isEnabled().catch(() => false))) {
-            await this.clickAtSafeSendDestination(sendButton, activeConversation).catch(() => undefined);
+          const retrySendButton =
+            (await this.waitForEnabledSendButton(page, 1_200, options.signal, failedProviderResponses)) ?? sendButton;
+          if (retrySendButton && (await retrySendButton.isEnabled().catch(() => false))) {
+            await this.clickAtSafeSendDestination(retrySendButton, activeConversation).catch(() => undefined);
+            await delay(150, options.signal);
+            if ((await this.readComposerText(composer)).length >= minExpectedLength) {
+              this.assertSafeSendDestination(page, activeConversation);
+              await retrySendButton.click({ timeout: 1_500 }).catch(() => undefined);
+            }
+          }
+          if (this.provider === "chatgpt" && failedProviderResponses.length === 0) {
+            const pollDeadline = Date.now() + 2_000;
+            let stillInComposer = true;
+            let stopAfterRetry: Locator | undefined;
+            let urlChangedToNewConv = false;
+            let domHasTurn = false;
+            const markerHash = ownershipMarkerHash(ownershipMarker);
+            const hashSet = new Set([markerHash]);
+
+            while (true) {
+              await delay(250, options.signal);
+              if (failedProviderResponses.length > 0) break;
+              stillInComposer = (await this.readComposerText(composer)).length >= minExpectedLength;
+              stopAfterRetry = await firstVisible(page, this.selectors.stopButton);
+              const currentConv = this.tracksConversationUrl
+                ? conversationFromUrl(page.url(), this.baseUrl, this.provider)
+                : undefined;
+              urlChangedToNewConv = !activeConversation && currentConv !== undefined;
+              if (!stillInComposer || stopAfterRetry || urlChangedToNewConv) break;
+
+              for (const sel of this.selectors.toolConversationUserMessages) {
+                const loc = page.locator(sel);
+                const cnt = await loc.count().catch(() => 0);
+                for (let idx = cnt - 1; idx >= 0; idx -= 1) {
+                  const txt = (await loc.nth(idx).innerText().catch(() => "")) || "";
+                  if (txt && containsOwnershipHash(txt, hashSet)) {
+                    domHasTurn = true;
+                    break;
+                  }
+                }
+                if (domHasTurn) break;
+              }
+              if (domHasTurn || Date.now() >= pollDeadline) break;
+            }
+
+            if (
+              failedProviderResponses.length === 0 &&
+              stillInComposer &&
+              !stopAfterRetry &&
+              !urlChangedToNewConv &&
+              !domHasTurn
+            ) {
+              const tooLongAfter = await this.checkChatGptMessageTooLong(page);
+              if (tooLongAfter) {
+                messageSubmitted = false;
+                throw new ChatGptMessageTooLongError(
+                  `ChatGPT báo tin nhắn gửi quá dài: "${tooLongAfter.slice(0, 200)}"`,
+                  { promptCharacters: message.length },
+                );
+              }
+              const usageLimitAfter = await this.checkChatGptUsageLimit(page);
+              if (usageLimitAfter) {
+                messageSubmitted = false;
+                throw new ChatGptUsageLimitError(
+                  `ChatGPT đã hết hạn mức sử dụng hiện tại: "${usageLimitAfter.slice(0, 200)}"`,
+                );
+              }
+              const diag = await this.diagnoseStalledComposer(page);
+              messageSubmitted = false;
+              throw new Error(
+                `ChatGPT chưa tiếp nhận tin nhắn (nội dung vẫn còn trong ô nhập và nút gửi không phản hồi)${diag ? `. Chi tiết DOM: ${diag}` : "."}`,
+              );
+            }
           }
         }
       }
@@ -2088,11 +2860,23 @@ export class ChatGptWebAdapter {
           page,
           activeConversation,
           ownershipMarker,
+          failedProviderResponses,
+          message.length,
         );
       } catch (error) {
+        if (
+          error instanceof ChatGptMessageTooLongError ||
+          error instanceof ChatGptUsageLimitError ||
+          error instanceof ChatGptFreshChatRecoveryError ||
+          error instanceof ChatGptNonRetryableSafetyError
+        ) {
+          throw error;
+        }
+        const causeDetail = error instanceof Error ? error.message.trim() : String(error ?? "").trim();
         throw new ChatGptConversationVerificationError(
           "Tin nhắn đã được gửi nhưng tool không xác minh được ID và quyền sở hữu chat mới. " +
-          "Đã chặn gửi lại để tránh trùng nội dung hoặc gửi nhầm chat.",
+          "Đã chặn gửi lại để tránh trùng nội dung hoặc gửi nhầm chat." +
+          (causeDetail ? ` Nguyên nhân: ${causeDetail}` : ""),
           { cause: error },
         );
       }
@@ -2120,7 +2904,7 @@ export class ChatGptWebAdapter {
       }
       throw error;
     } finally {
-      if (this.provider !== "chatgpt" && typeof page.off === "function") {
+      if (typeof page.off === "function") {
         page.off("response", onProviderResponse);
       }
       options.signal?.removeEventListener("abort", onAbort);
@@ -2240,62 +3024,103 @@ export class ChatGptWebAdapter {
   /**
    * DOM Virtualization & Memory Pruning:
    * Replaces heavy historical turn contents (thousands of DOM nodes, markdown, KaTeX)
-   * with lightweight compact placeholder elements. Preserves turn containers and test IDs
-   * so baseline counting, ordinal tracking, and server conversation continuity remain 100% intact,
-   * while freeing up to 5-7 GB of Chromium renderer memory.
+   * with lightweight compact placeholder elements. Preserves turn containers, the
+   * Turn 0 ownership marker (in compact form), and the latest turn intact so baseline
+   * counting, ownership verification, and server continuity remain 100% intact.
    */
   public async pruneHistoricalTurnDom(page: Page): Promise<void> {
     if (!page || page.isClosed()) return;
+    const isQwen = this.provider === "qwen";
     try {
-      await page.evaluate(() => {
-        // 1. Prune historical assistant messages
-        const assistantSelectors = [
-          '[data-message-author-role="assistant"]',
-          '[data-markdown-text-style="assistant-message"]',
-          '.ds-markdown',
-          'article:has([data-message-author-role="assistant"])',
-        ].join(", ");
-        const assistantNodes = document.querySelectorAll(assistantSelectors);
+      await page.evaluate((qwenMode: boolean) => {
+        const selectCanonicalNodes = (selectorGroups: readonly string[]): HTMLElement[] => {
+          for (const sel of selectorGroups) {
+            const matched = Array.from(document.querySelectorAll(sel)) as HTMLElement[];
+            if (matched.length > 0) {
+              // Drop ancestor wrappers if a nested descendant matches the same selector.
+              return matched.filter((el) => !matched.some((other) => other !== el && el.contains(other)));
+            }
+          }
+          return [];
+        };
+
+        const replaceWithBadge = (target: HTMLElement, text: string, isAssistant: boolean): void => {
+          const badge = document.createElement("div");
+          badge.dataset.toolPrunedPlaceholder = "true";
+          badge.style.cssText = isAssistant
+            ? "padding: 8px 12px; margin: 4px 0; background: rgba(16,163,127,0.06); border-left: 3px solid #10a37f; border-radius: 4px; font-size: 13px; color: #444; font-style: italic;"
+            : "padding: 6px 10px; margin: 2px 0; background: rgba(128,128,128,0.05); border-radius: 4px; font-size: 12px; color: #777; font-style: italic;";
+          badge.textContent = text;
+          if (typeof target.replaceChildren === "function") {
+            target.replaceChildren(badge);
+          } else {
+            target.textContent = text;
+          }
+        };
+
+        // 1. Prune historical assistant messages (strictly leave latest turn at length - 1 intact)
+        const assistantSelectorGroups = qwenMode
+          ? [
+              "div.qwen-chat-message-assistant div.response-message-content.t2t.phase-answer",
+              "div.qwen-chat-message-assistant div.response-message-content.phase-answer",
+            ]
+          : [
+              '[data-markdown-text-style="assistant-message"]',
+              '[data-message-author-role="assistant"]',
+              "[data-dil-message-id]",
+              "[data-dil-source-message-id]",
+              ".ds-markdown",
+            ];
+        const assistantNodes = selectCanonicalNodes(assistantSelectorGroups);
         if (assistantNodes.length > 1) {
-          // Leave the most recent turn intact (length - 1)
           for (let i = 0; i < assistantNodes.length - 1; i++) {
-            const node = assistantNodes[i] as HTMLElement;
-            if (node && !node.dataset.toolPruned) {
-              const contentContainer = (node.querySelector(".markdown") ?? node) as HTMLElement;
-              if (contentContainer && (contentContainer.textContent?.length ?? 0) > 200) {
-                node.dataset.toolPruned = "true";
-                contentContainer.innerHTML =
-                  '<div style="padding: 8px 12px; margin: 4px 0; background: rgba(16,163,127,0.06); border-left: 3px solid #10a37f; border-radius: 4px; font-size: 13px; color: #444; font-style: italic;">' +
-                  '✓ Bản dịch đoạn này đã hoàn tất & lưu an toàn vào máy (Nội dung đã thu gọn để tối ưu RAM)' +
-                  '</div>';
-              }
+            const node = assistantNodes[i];
+            if (!node || node.dataset.toolPruned === "true") continue;
+            const contentContainer = (node.querySelector(".markdown") as HTMLElement | null) ?? node;
+            if (contentContainer && (contentContainer.textContent?.length ?? 0) > 200) {
+              node.dataset.toolPruned = "true";
+              contentContainer.dataset.toolPruned = "true";
+              replaceWithBadge(
+                contentContainer,
+                "✓ Phản hồi AI cũ đã hoàn tất & lưu an toàn vào máy (Đã thu gọn để tối ưu RAM)",
+                true,
+              );
             }
           }
         }
 
-        // 2. Prune historical user messages
-        const userSelectors = [
-          '[data-message-author-role="user"]',
-          '.ds-message-user',
-        ].join(", ");
-        const userNodes = document.querySelectorAll(userSelectors);
+        // 2. Prune historical user messages (compact Turn 0 down to just its ownership marker)
+        const userSelectorGroups = qwenMode
+          ? ["div.qwen-chat-message.qwen-chat-message-user p.user-message-content"]
+          : [
+              '[data-user-message-bubble="true"]',
+              '[data-message-author-role="user"]',
+              '[data-chatgpt-search-unit-key$=":user"]',
+              '[data-content-search-unit-key$=":user"]',
+              ".ds-message-user",
+            ];
+        const userNodes = selectCanonicalNodes(userSelectorGroups);
         if (userNodes.length > 1) {
           for (let i = 0; i < userNodes.length - 1; i++) {
-            const node = userNodes[i] as HTMLElement;
-            if (node && !node.dataset.toolPruned) {
-              if ((node.textContent?.length ?? 0) > 200) {
-                node.dataset.toolPruned = "true";
-                node.innerHTML =
-                  '<div style="padding: 6px 10px; margin: 2px 0; background: rgba(128,128,128,0.05); border-radius: 4px; font-size: 12px; color: #777; font-style: italic;">' +
-                  '✓ Prompt đã gửi thành công (Đã thu gọn để tối ưu RAM)' +
-                  '</div>';
-              }
+            const node = userNodes[i];
+            if (!node || node.dataset.toolPruned === "true") continue;
+            const rawText = node.textContent ?? "";
+            if (rawText.length > 200) {
+              node.dataset.toolPruned = "true";
+              const markerMatch = i === 0 ? /\bTDTOWN_[a-f0-9]{32}\b/u.exec(rawText) : null;
+              const compactLabel = markerMatch
+                ? `✓ Prompt đã gửi thành công (Đã thu gọn để tối ưu RAM) [${markerMatch[0]}]`
+                : "✓ Prompt đã gửi thành công (Đã thu gọn để tối ưu RAM)";
+              replaceWithBadge(node, compactLabel, false);
             }
           }
         }
-      });
-    } catch {
-      // Non-fatal if page closed or evaluating during navigation
+      }, isQwen);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!page.isClosed() && !msg.includes("page.evaluate unavailable")) {
+        console.warn("[ChatGPT] pruneHistoricalTurnDom skipped:", msg);
+      }
     }
   }
 
@@ -2434,6 +3259,7 @@ export class ChatGptWebAdapter {
     const context = this.context;
     this.freshConversationRecoveryArmed = false;
     this.pageCrashed = false;
+    this.conversationsSinceTabReset = 0;
     if (!options.strict) {
       this.context = undefined;
       this.page = undefined;
@@ -2710,11 +3536,17 @@ export class ChatGptWebAdapter {
     // succeeded, then the unconditional navigation immediately turned the
     // same session into `login-required`.
     //
-    // Keep the verified root in place. Navigation remains mandatory when the
-    // page is a conversation (owned, abandoned, or personal), so the existing
-    // fail-closed destination checks are unchanged.
-    if (options.forceNavigation || !isBaseLandingUrl(page.url(), this.baseUrl)) {
+    // Keep the verified root in place when already clean. After deleting a
+    // conversation, ChatGPT typically redirects to `/` and clears turns itself;
+    // wait briefly for that clean root before paying the cost of a full reload.
+    if (!isBaseLandingUrl(page.url(), this.baseUrl)) {
       await page.goto(this.baseUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    } else if (options.forceNavigation) {
+      const alreadyCleanRoot = await this.waitForFreshConversationRoot(page, 800)
+        .then(() => true, () => false);
+      if (!alreadyCleanRoot) {
+        await page.goto(this.baseUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      }
     }
     if (!isBaseLandingUrl(page.url(), this.baseUrl)) {
       throw new ChatGptNonRetryableSafetyError(
@@ -2739,6 +3571,7 @@ export class ChatGptWebAdapter {
         "ChatGPT đã rời trang chat mới trước khi gửi. Đã dừng và chưa gửi nội dung.",
       );
     }
+    await this.pruneStaleChatGptDrafts(page);
   }
 
   private async loadVerifiedToolConversation(): Promise<ToolCreatedConversation | undefined> {
@@ -2836,6 +3669,9 @@ export class ChatGptWebAdapter {
         throw new Error("SAFETY_SEND_ELEMENT_NOT_ACTIONABLE");
       }
       const btn = (element.closest("button") || element) as HTMLElement;
+      if ((btn as HTMLButtonElement).disabled || btn.getAttribute("aria-disabled") === "true") {
+        throw new Error("SAFETY_SEND_ELEMENT_DISABLED");
+      }
       try {
         btn.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, view: window }));
         btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window }));
@@ -2873,28 +3709,71 @@ export class ChatGptWebAdapter {
     page: Page,
     conversation: ToolCreatedConversation,
     submittedOwnershipHash: string,
+    failedProviderResponses: readonly string[] = [],
+    promptCharacters?: number,
   ): Promise<void> {
     const deadline = Date.now() + this.conversationUrlTimeoutMs;
     const expectedHashes = new Set([submittedOwnershipHash]);
+    const strictChatGptUserSelectors =
+      this.provider === "chatgpt"
+        ? this.selectors.toolConversationUserMessages.filter(
+            (s) => s !== '[data-testid^="conversation-turn-"]' && s !== "[data-message-id]",
+          )
+        : this.selectors.toolConversationUserMessages;
+
     do {
       this.assertExactToolConversation(page, conversation);
+
+      if (this.provider === "chatgpt") {
+        if (failedProviderResponses.length > 0) {
+          const summary = [...new Set(failedProviderResponses)].slice(0, 4).join(", ");
+          if (/\b413\b/u.test(summary)) {
+            throw new ChatGptMessageTooLongError(
+              `ChatGPT báo tin nhắn gửi quá dài (HTTP 413: ${summary}).`,
+              { promptCharacters },
+            );
+          }
+          if (/\b429\b/u.test(summary)) {
+            throw new Error(
+              `ChatGPT trả lỗi giới hạn tốc độ (HTTP 429: ${summary}) nên không lưu được tin nhắn đầu tiên.`,
+            );
+          }
+        }
+        const tooLong = await this.checkChatGptMessageTooLong(page);
+        if (tooLong) {
+          throw new ChatGptMessageTooLongError(
+            `ChatGPT báo tin nhắn gửi quá dài: "${tooLong.slice(0, 200)}"`,
+            { promptCharacters },
+          );
+        }
+        const usageLimit = await this.checkChatGptUsageLimit(page);
+        if (usageLimit) {
+          throw new ChatGptUsageLimitError(
+            `ChatGPT đã hết hạn mức sử dụng hiện tại: "${usageLimit.slice(0, 200)}"`,
+          );
+        }
+        const contextLimit = await this.checkChatGptContextLimit(page);
+        if (contextLimit) {
+          throw new ChatGptFreshChatRecoveryError(
+            `ChatGPT hiển thị thông báo ngữ cảnh: "${contextLimit.slice(0, 200)}"`,
+          );
+        }
+      }
+
       // Kimi exposes one logical user turn through several nested aliases
       // (`.chat-content-item-user`, `.user-content`, `.segment-user`), and
-      // Gemini nests `<user-query-content>` inside `<user-query>`. A combined
-      // selector therefore returns the same single turn several times and the
-      // ownership check would reject a chat the tool just created. Use the
-      // first populated canonical selector for those providers; ChatGPT keeps
-      // its historical combined-selector check because its selectors are
-      // mutually exclusive in that DOM.
-      let messages = page.locator(this.selectors.toolConversationUserMessages.join(", "));
-      for (const candidateSelector of this.selectors.toolConversationUserMessages) {
+      // Gemini nests `<user-query-content>` inside `<user-query>`.
+      let messages = page.locator(strictChatGptUserSelectors.join(", "));
+      let matchedStrictUserSelector = false;
+      for (const candidateSelector of strictChatGptUserSelectors) {
         const candidate = page.locator(candidateSelector);
         if (await candidate.count() > 0) {
           messages = candidate;
+          matchedStrictUserSelector = true;
           break;
         }
       }
-      const count = await messages.count();
+      const count = matchedStrictUserSelector ? await messages.count() : 0;
       if (count > 1) {
         // While the new chat swaps in, the previously open conversation can
         // still be painted for a moment. Wait for the DOM to settle instead of
@@ -2911,7 +3790,8 @@ export class ChatGptWebAdapter {
       if (count === 1) {
         const text =
           (await messages.first().innerText().catch(() => "")) ||
-          (await messages.first().textContent().catch(() => ""));
+          (await messages.first().textContent().catch(() => "")) ||
+          "";
         if (text && containsOwnershipHash(text, expectedHashes)) return;
 
         const bodyText = await page
@@ -2923,13 +3803,39 @@ export class ChatGptWebAdapter {
           await delay(250);
           continue;
         }
+        const strayMarkers = bodyText ? extractOwnershipMarkers(bodyText) : [];
+        const bodySample = (bodyText || text || "").replace(/\s+/g, " ").trim().slice(0, 120);
         throw new Error(
-          "Tin nhắn đầu tiên trong chat không có marker sở hữu tool vừa gửi. Tool không lưu ID chat này.",
+          `Tin nhắn đầu tiên trong chat không có marker sở hữu tool vừa gửi. Tool không lưu ID chat này. (markers=${strayMarkers.join(",") || "none"}, turnLen=${text.length}, bodyLen=${bodyText.length}${bodySample ? `, sample="${bodySample}"` : ""})`,
         );
       }
       if (Date.now() < deadline) await delay(200);
     } while (Date.now() < deadline);
-    throw new Error("Không xác minh được tin nhắn đầu tiên trong chat mới do tool tạo.");
+
+    const domDiag = this.provider === "chatgpt"
+      ? await page
+          .evaluate(() => {
+            const userCount = document.querySelectorAll(
+              '[data-message-author-role="user"], [data-user-message-bubble="true"], [data-chatgpt-search-unit-key$=":user"], [data-content-search-unit-key$=":user"]',
+            ).length;
+            const turnCount = document.querySelectorAll('[data-testid^="conversation-turn-"], [data-turn-key]').length;
+            const alerts = Array.from(document.querySelectorAll('[role="alert"], .text-red-500, [data-testid*="error"]'))
+              .filter(
+                (el) =>
+                  !el.closest('nav, [data-testid*="sidebar"], header') &&
+                  !el.querySelector('#prompt-textarea, [contenteditable="true"], textarea') &&
+                  (el.textContent?.length ?? 0) <= 1500,
+              )
+              .map((el) => (el.textContent || "").replace(/\s+/g, " ").trim())
+              .filter(Boolean)
+              .slice(0, 2);
+            return `user=${userCount}, turn=${turnCount}${alerts.length ? `, alert="${alerts.join(" | ").slice(0, 140)}"` : ""}`;
+          })
+          .catch(() => "")
+      : "";
+    throw new Error(
+      `Không xác minh được tin nhắn đầu tiên trong chat mới do tool tạo.${domDiag ? ` (${domDiag})` : ""}`,
+    );
   }
 
   private async verifySubmittedOwnershipMarker(
@@ -2969,8 +3875,17 @@ export class ChatGptWebAdapter {
   private async deleteToolConversation(
     page: Page,
     conversation: ToolCreatedConversation,
+    options: { allowCurrentPageShortcut?: boolean } = {},
   ): Promise<void> {
-    await page.goto(conversation.url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    const canDeleteInPlace =
+      options.allowCurrentPageShortcut === true
+      && this.tracksConversationUrl
+      && this.sessionVerifiedToolConversationId === conversation.id
+      && isSameConversationUrl(page.url(), conversation, this.baseUrl, this.provider);
+
+    if (!canDeleteInPlace) {
+      await page.goto(conversation.url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    }
     if (!isSameConversationUrl(page.url(), conversation, this.baseUrl, this.provider)) {
       const status = await this.refreshStatus(5_000);
       if (status.status === "ready" && isBaseLandingUrl(page.url(), this.baseUrl)) {
@@ -3069,6 +3984,8 @@ export class ChatGptWebAdapter {
     page: Page,
     expected: ToolCreatedConversation | undefined,
     submittedOwnershipMarker: string,
+    failedProviderResponses: readonly string[] = [],
+    promptCharacters?: number,
   ): Promise<ToolCreatedConversation> {
     const deadline = Date.now() + this.conversationUrlTimeoutMs;
     const submittedOwnershipHash = ownershipMarkerHash(submittedOwnershipMarker);
@@ -3076,21 +3993,99 @@ export class ChatGptWebAdapter {
       return await this.rememberMarkerConversation(page, expected, submittedOwnershipHash);
     }
     let kimiCandidate: ToolCreatedConversation | undefined;
+    let firstNetworkFailureAt: number | undefined;
     do {
       const currentConversation = conversationFromUrl(page.url(), this.baseUrl, this.provider);
         if (currentConversation && this.provider === "kimi") kimiCandidate = currentConversation;
         const conversation = currentConversation ?? kimiCandidate;
         if (!conversation) {
+          if (this.provider === "chatgpt" && failedProviderResponses.length > 0) {
+            firstNetworkFailureAt ??= Date.now();
+            if (Date.now() - firstNetworkFailureAt >= 500) {
+              const summary = [...new Set(failedProviderResponses)].slice(0, 4).join(", ");
+              if (/\b413\b/u.test(summary)) {
+                throw new ChatGptMessageTooLongError(
+                  `ChatGPT báo tin nhắn gửi quá dài (HTTP 413: ${summary}) nên chưa thể tạo cuộc trò chuyện mới.`,
+                  { promptCharacters },
+                );
+              }
+              if (/\b429\b/u.test(summary)) {
+                throw new Error(
+                  `ChatGPT trả lỗi giới hạn tốc độ (HTTP 429: ${summary}) nên chưa tạo được cuộc trò chuyện mới.`,
+                );
+              }
+              if (/\b(?:401|403)\b/u.test(summary)) {
+                throw new Error(
+                  `ChatGPT từ chối yêu cầu gửi tin (${summary}; có thể hết phiên hoặc vướng xác minh Cloudflare).`,
+                );
+              }
+              throw new Error(`ChatGPT gặp lỗi máy chủ/mạng khi tạo chat (${summary}).`);
+            }
+          }
+          if (this.provider === "qwen") {
+            const qwenBlockedText = await page
+              .evaluate(() => {
+                const cards = document.querySelectorAll(
+                  'section.exceed-limit-error-card, .exceed-limit-error-card, [class*="exceed-limit-error"], [role="alert"], .ant-message-notice',
+                );
+                for (const card of cards) {
+                  if (card.closest("nav, aside")) continue;
+                  const txt = (card.textContent ?? "").replace(/\s+/gu, " ").trim();
+                  if (txt) return txt.slice(0, 400);
+                }
+                return "";
+              })
+              .catch(() => "");
+            if (qwenBlockedText) {
+              const limitKind = classifyQwenLimitText(qwenBlockedText);
+              if (limitKind === "rpm_limit") {
+                throw new QwenRateLimitError(
+                  `Qwen AI tạm giới hạn tốc độ gửi (${qwenBlockedText.slice(0, 140)}). Tool sẽ chờ hạ nhiệt rồi thử lại.`,
+                  15_000,
+                );
+              }
+              if (limitKind === "daily_quota" || /limit|upgrade/iu.test(qwenBlockedText)) {
+                await this.throwQwenLimitOrFallback(page, qwenBlockedText);
+              }
+            }
+          }
+          const chatGptTooLong = this.provider === "chatgpt"
+            ? await this.checkChatGptMessageTooLong(page)
+            : null;
+          if (chatGptTooLong) {
+            throw new ChatGptMessageTooLongError(
+              `ChatGPT báo tin nhắn gửi quá dài: "${chatGptTooLong.slice(0, 200)}"`,
+              { promptCharacters },
+            );
+          }
+          const chatGptUsageLimit = this.provider === "chatgpt"
+            ? await this.checkChatGptUsageLimit(page)
+            : null;
+          if (chatGptUsageLimit) {
+            throw new ChatGptUsageLimitError(
+              `ChatGPT đã hết hạn mức sử dụng hiện tại: "${chatGptUsageLimit.slice(0, 200)}"`,
+            );
+          }
           const pageError = await page
             .evaluate(() => {
+              const userAndEditorSelectors =
+                '[data-message-author-role="user"], [data-user-message-bubble="true"], [data-chatgpt-search-unit-key*="user"], [data-content-search-unit-key*="user"], [class*="user-message"], #prompt-textarea, [contenteditable="true"], textarea';
               const alerts = document.querySelectorAll(
-                '[role="alert"], [data-testid*="error"], .text-red-500, div[class*="toast"], div[class*="banner"]',
+                '[role="alert"], [data-testid*="error"], [data-testid*="banner"], .text-red-500, div.toast',
               );
               for (const el of alerts) {
-                if (el.closest('nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header')) continue;
-                const text = el.textContent?.trim() || "";
                 if (
-                  /(?:cửa sổ ngữ cảnh|ngữ cảnh đã đầy|context window is full|conversation is too long|this conversation is too long|reached the (?:message|conversation) limit|cuộc trò chuyện quá dài|something went wrong|rate limit|quota|đã xảy ra lỗi|vui lòng thử lại)/iu.test(
+                  el.closest(`nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header, ${userAndEditorSelectors}`) ||
+                  el.querySelector('#prompt-textarea, [contenteditable="true"], textarea') ||
+                  (el.textContent?.length ?? 0) > 1500
+                ) {
+                  continue;
+                }
+                const clone = el.cloneNode(true) as Element;
+                for (const node of clone.querySelectorAll(userAndEditorSelectors)) node.remove();
+                const text = clone.textContent?.trim() || "";
+                if (
+                  /(?:cửa sổ ngữ cảnh|ngữ cảnh đã đầy|context window is full|conversation is too long|this conversation is too long|reached the (?:message|conversation) limit|cuộc trò chuyện quá dài|something went wrong|something seems to have gone wrong|rate limit|too many requests|quota|unable to load|network error|session expired|cloudflare|verify you are human|đã xảy ra lỗi|vui lòng thử lại)/iu.test(
                     text,
                   )
                 ) {
@@ -3134,6 +4129,8 @@ export class ChatGptWebAdapter {
               verificationPage,
               conversation,
               submittedOwnershipHash,
+              failedProviderResponses,
+              promptCharacters,
             );
           } else {
             const verifiedOwner = persisted ?? expected;
@@ -3355,14 +4352,17 @@ export class ChatGptWebAdapter {
     const hardDeadline = startedAt + timeoutMs;
     let deadline = this.provider === "deepseek"
       ? Math.min(hardDeadline, startedAt + DEEPSEEK_INITIAL_RESPONSE_TIMEOUT_MS)
-      : this.provider === "chatgpt"
-        ? Math.min(hardDeadline, startedAt + Math.min(timeoutMs, CHATGPT_INITIAL_RESPONSE_TIMEOUT_MS))
-        : hardDeadline;
+      : this.provider === "qwen"
+        ? Math.min(hardDeadline, startedAt + Math.min(timeoutMs, QWEN_INITIAL_RESPONSE_TIMEOUT_MS))
+        : this.provider === "chatgpt"
+          ? Math.min(hardDeadline, startedAt + Math.min(timeoutMs, CHATGPT_INITIAL_RESPONSE_TIMEOUT_MS))
+          : hardDeadline;
     let responseLocator: Locator | undefined;
     let responsePage = page;
     let selectedResponseSelector = "";
     let previousText = "";
     let stableChecks = 0;
+    let qwenPreferClicked = false;
     let observerPage: Page | undefined;
     let observerVerified = false;
     let nextObserverRefreshAt = Date.now() + 30_000;
@@ -3522,10 +4522,100 @@ export class ChatGptWebAdapter {
         }
 
         const stopButtonVisible = Boolean(await firstVisible(responsePage, this.selectors.stopButton));
-        const stillStreaming = await this.responseStillStreaming(responsePage);
+        const qwenThinkingActive = this.provider === "qwen"
+          && Boolean(await firstVisible(responsePage, ["div.qwen-chat-status-card-title-animate", ".qwen-chat-status-card-title"]));
+        const stillStreaming = (await this.responseStillStreaming(responsePage)) || qwenThinkingActive;
         const isActivelyGenerating = stopButtonVisible || stillStreaming;
 
+        if (this.provider === "qwen" && !previousText) {
+          if (
+            !stopButtonVisible
+            && !qwenThinkingActive
+            && failedProviderResponses.some((entry) => entry.startsWith("429"))
+          ) {
+            throw new QwenRateLimitError(
+              "Qwen AI báo giới hạn tần suất (HTTP 429 / quá nhiều yêu cầu mỗi phút). Tool sẽ chờ hạ nhiệt rồi thử lại.",
+              15_000,
+            );
+          }
+          if (!responseLocator && !qwenPreferClicked) {
+            const preferBtn = await firstVisible(responsePage, ["button.smrm-card__prefer-btn"]);
+            if (preferBtn) {
+              qwenPreferClicked = true;
+              await preferBtn.click({ timeout: 3_000 }).catch(() => undefined);
+              await delay(300, signal);
+              continue;
+            }
+          }
+          const exceedCardText = !isActivelyGenerating
+            ? await responsePage
+              .evaluate(() => {
+                const cards = document.querySelectorAll(
+                  'section.exceed-limit-error-card, .exceed-limit-error-card, [class*="exceed-limit-error"]',
+                );
+                for (const card of cards) {
+                  if (card.closest("nav, aside")) continue;
+                  const txt = (card.textContent ?? "").replace(/\s+/gu, " ").trim();
+                  if (txt) return txt.slice(0, 400);
+                }
+                return "";
+              })
+              .catch(() => "")
+            : "";
+          if (exceedCardText) {
+            const cardLimitKind = classifyQwenLimitText(exceedCardText);
+            if (cardLimitKind === "rpm_limit") {
+              throw new QwenRateLimitError(
+                `Qwen AI tạm giới hạn tốc độ gửi (${exceedCardText.slice(0, 140)}). Tool sẽ chờ hạ nhiệt rồi thử lại.`,
+                15_000,
+              );
+            }
+            await this.throwQwenLimitOrFallback(responsePage, exceedCardText);
+          }
+          const qwenNotice = await responsePage
+            .evaluate(() => {
+              const candidates = document.querySelectorAll(
+                '[role="alert"], .ant-message-notice, div[class*="toast"], div[class*="banner"], section.exceed-limit-error-card, .exceed-limit-error-card, .qwen-chat-message-assistant',
+              );
+              const collected: string[] = [];
+              for (const el of candidates) {
+                if (el.closest("nav, aside")) continue;
+                const txt = (el.textContent ?? "").replace(/\s+/gu, " ").trim();
+                if (txt) collected.push(txt);
+              }
+              return collected.join(" | ").slice(0, 1200);
+            })
+            .catch(() => "");
+          if (qwenNotice) {
+            const limitKind = classifyQwenLimitText(qwenNotice);
+            if (limitKind === "daily_quota") {
+              await this.throwQwenLimitOrFallback(responsePage, qwenNotice);
+            }
+            if (limitKind === "rpm_limit" && !isActivelyGenerating) {
+              throw new QwenRateLimitError(
+                `Qwen AI tạm giới hạn tốc độ gửi (${qwenNotice.slice(0, 120)}). Tool sẽ chờ hạ nhiệt rồi thử lại.`,
+                15_000,
+              );
+            }
+            if (!isActivelyGenerating && /the current content is empty,\s*please regenerate/iu.test(qwenNotice)) {
+              throw new Error("Qwen AI trả về nội dung trống (yêu cầu tạo lại).");
+            }
+          }
+        }
+
         if (this.provider === "chatgpt") {
+          const tooLongNotice = await this.checkChatGptMessageTooLong(responsePage);
+          if (tooLongNotice) {
+            throw new ChatGptMessageTooLongError(
+              `ChatGPT báo tin nhắn gửi quá dài: "${tooLongNotice.slice(0, 200)}"`,
+            );
+          }
+          const usageLimit = await this.checkChatGptUsageLimit(responsePage);
+          if (usageLimit) {
+            throw new ChatGptUsageLimitError(
+              `ChatGPT đã hết hạn mức sử dụng hiện tại: "${usageLimit.slice(0, 200)}"`,
+            );
+          }
           const contextLimit = await this.checkChatGptContextLimit(responsePage);
           if (contextLimit) {
             throw new ChatGptFreshChatRecoveryError(
@@ -3542,13 +4632,23 @@ export class ChatGptWebAdapter {
 
         const hasExplicitGenerationError = !isActivelyGenerating && await responsePage
           .evaluate(() => {
+            const userAndEditorSelectors =
+              '[data-message-author-role="user"], [data-user-message-bubble="true"], [data-chatgpt-search-unit-key*="user"], [data-content-search-unit-key*="user"], [class*="user-message"], #prompt-textarea, [contenteditable="true"], textarea';
             const errorBanners = document.querySelectorAll(
               '[data-testid*="error"], .text-red-500, [role="alert"]',
             );
             for (const el of errorBanners) {
-              if (el.closest('nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header')) continue;
-              const text = el.textContent?.trim() || "";
-              if (/(?:error generating a response|something went wrong|an error occurred|đã xảy ra lỗi|vui lòng thử lại|thao tác thất bại)/iu.test(text)) {
+              if (
+                el.closest(`nav, [data-testid*="sidebar"], [aria-label*="sidebar" i], header, ${userAndEditorSelectors}`) ||
+                el.querySelector('#prompt-textarea, [contenteditable="true"], textarea') ||
+                (el.textContent?.length ?? 0) > 1500
+              ) {
+                continue;
+              }
+              const clone = el.cloneNode(true) as Element;
+              for (const node of clone.querySelectorAll(userAndEditorSelectors)) node.remove();
+              const text = clone.textContent?.trim() || "";
+              if (/(?:error generating a response|something went wrong|an error occurred|đã xảy ra lỗi|vui lòng thử lại|vui lòng chỉnh sửa và gửi lại|thao tác thất bại|quá dài|too long|submit something shorter)/iu.test(text)) {
                 return true;
               }
             }
@@ -3585,6 +4685,9 @@ export class ChatGptWebAdapter {
 
           if (text && text === previousText && responseComplete) stableChecks += 1;
           else stableChecks = 0;
+          if (this.provider === "qwen" && (qwenThinkingActive || (text && text !== previousText) || isActivelyGenerating)) {
+            deadline = Math.min(hardDeadline, Date.now() + QWEN_RESPONSE_IDLE_TIMEOUT_MS);
+          }
           if (this.provider === "deepseek" && text && text !== previousText) {
             deadline = Math.min(hardDeadline, Date.now() + DEEPSEEK_RESPONSE_IDLE_TIMEOUT_MS);
           }
@@ -3593,7 +4696,14 @@ export class ChatGptWebAdapter {
           }
           previousText = text;
 
-          if (text && stableChecks >= 3) {
+          // On Qwen Web, stopButtonVisible can briefly disappear for ~1-2s before the
+          // Copy action appears or while switching from thinking to answer streaming.
+          // Only confirm completion fast (3 checks) when Copy or a closing XML tag is
+          // present; otherwise require 10 unchanged checks (5s) before finalizing.
+          const requiredStableChecks = this.provider === "qwen" && !hasCompletionAction && !hasClosingTag
+            ? 10
+            : 3;
+          if (text && stableChecks >= requiredStableChecks) {
             if (this.provider === "kimi") {
               console.warn(
                 `[Kimi] Đã chọn phản hồi bằng ${selectedResponseSelector || "selector không rõ"}; độ dài ${text.length}.`,
@@ -3631,18 +4741,26 @@ export class ChatGptWebAdapter {
       }
       await observerPage?.close().catch(() => undefined);
     }
-    const providerDiagnostic = this.provider === "kimi" || this.provider === "deepseek" || this.provider === "gemini"
+    const providerDiagnostic = this.provider === "kimi" || this.provider === "deepseek" || this.provider === "gemini" || this.provider === "qwen"
       ? await this.kimiResponseDomDiagnostic(page)
       : "";
     const failedNetwork = [...new Set(failedProviderResponses)].slice(0, 8).join(", ");
-    const providerLabel = this.provider === "kimi"
-      ? "Kimi AI"
-      : this.provider === "deepseek"
-        ? "DeepSeek AI"
+    const providerLabel = this.provider === "qwen"
+      ? "Qwen AI"
+      : this.provider === "kimi"
+        ? "Kimi AI"
+        : this.provider === "deepseek"
+          ? "DeepSeek AI"
+          : this.provider === "gemini"
+            ? "Gemini AI"
+            : "ChatGPT";
+    const diagnosticLabel = this.provider === "qwen"
+      ? "Qwen"
+      : this.provider === "kimi"
+        ? "Kimi"
         : this.provider === "gemini"
-          ? "Gemini AI"
-          : "ChatGPT";
-    const diagnosticLabel = this.provider === "kimi" ? "Kimi" : this.provider === "gemini" ? "Gemini" : "DeepSeek";
+          ? "Gemini"
+          : "DeepSeek";
     const diagnosticSuffix =
       (providerDiagnostic ? ` ${diagnosticLabel} DOM: ${providerDiagnostic}` : "")
       + (failedNetwork ? ` ${diagnosticLabel} HTTP: ${failedNetwork}` : "");
@@ -3739,6 +4857,10 @@ export class ChatGptWebAdapter {
    * model picker skip this entirely.
    */
   private async ensurePreferredModel(page: Page): Promise<void> {
+    if (this.provider === "qwen") {
+      await this.ensureQwenModelAndToolsDisabled(page);
+      return;
+    }
     const picker = this.selectors.modelPicker;
     if (!picker) return;
     const closeMenu = async (): Promise<void> => {
@@ -3885,7 +5007,269 @@ export class ChatGptWebAdapter {
     return [];
   }
 
+  private qwenProfileDayKey(): string {
+    const now = new Date();
+    const dayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    return `${this.profileDirectory}::${dayKey}`;
+  }
+
+  private excludedQwenModelsForCurrentProfile(): Set<string> {
+    return this.exhaustedQwenModelsByProfileDay.get(this.qwenProfileDayKey()) ?? new Set<string>();
+  }
+
+  private markQwenModelExhausted(label: string): string {
+    const normalized = normalizeQwenModelKey(label);
+    const key = this.qwenProfileDayKey();
+    let set = this.exhaustedQwenModelsByProfileDay.get(key);
+    if (!set) {
+      set = new Set<string>();
+      this.exhaustedQwenModelsByProfileDay.set(key, set);
+    }
+    if (normalized) set.add(normalized);
+    return label.trim() || normalized;
+  }
+
+  private createQwenModelDriver(page: Page, waitTriggerMs = 4_000): QwenModelDriver | undefined {
+    const picker = this.selectors.modelPicker;
+    if (!picker) return undefined;
+    const closeMenu = async (): Promise<void> => {
+      await page.keyboard.press("Escape").catch(() => undefined);
+    };
+    return {
+      currentLabel: async () => {
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          const text = await this.readModelLabel(page, picker);
+          if (text) return text;
+          await delay(300);
+        }
+        return "";
+      },
+      openMenu: async () => {
+        let trigger = await firstVisible(page, picker.trigger);
+        if (!trigger && waitTriggerMs > 0) {
+          const waitDeadline = Date.now() + waitTriggerMs;
+          while (!trigger && Date.now() < waitDeadline) {
+            await delay(250);
+            trigger = await firstVisible(page, picker.trigger);
+          }
+        }
+        if (!trigger) {
+          throw new Error("Không tìm thấy nút chọn model của Qwen AI trên giao diện.");
+        }
+        await trigger.click({ timeout: 8_000 });
+        const menuDeadline = Date.now() + 3_000;
+        do {
+          for (const optionSelector of picker.options) {
+            const count = await page.locator(optionSelector).count().catch(() => 0);
+            if (count > 0) return;
+          }
+          await delay(150);
+        } while (Date.now() < menuDeadline);
+      },
+      options: async () => {
+        for (const optionSelector of picker.options) {
+          const nodes = page.locator(optionSelector);
+          const count = await nodes.count().catch(() => 0);
+          if (count === 0) continue;
+          const entries: Array<{ label: string; disabled: boolean; select: () => Promise<void> }> = [];
+          for (let index = 0; index < count; index += 1) {
+            const locator = nodes.nth(index);
+            if (!await locator.isVisible().catch(() => false)) continue;
+            const nameNode = locator.locator(".wms-list__name-text").first();
+            const label = (
+              await nameNode.innerText().catch(() => "")
+              || await locator.innerText().catch(() => "")
+            ).trim().replace(/\s+/gu, " ");
+            const disabled = (await locator.getAttribute("aria-disabled").catch(() => null)) === "true";
+            if (label) {
+              entries.push({
+                label,
+                disabled,
+                select: async () => {
+                  await locator.click({ timeout: 8_000 });
+                  await delay(600);
+                },
+              });
+            }
+          }
+          if (entries.length > 0) return entries;
+        }
+        return [];
+      },
+      expandMoreModels: async () => {
+        const moreEntry = await firstVisible(page, ["div.wms-more-entry"]);
+        if (!moreEntry) return false;
+        await moreEntry.click({ timeout: 5_000 }).catch(() => undefined);
+        await delay(300);
+        return true;
+      },
+      closeMenu,
+    };
+  }
+
+  private async hasAnotherAvailableQwenModel(page: Page): Promise<boolean> {
+    const picker = this.selectors.modelPicker;
+    if (!picker) return false;
+    const trigger = await firstVisible(page, picker.trigger);
+    if (!trigger) return false;
+    const driver = this.createQwenModelDriver(page, 0);
+    if (!driver) return false;
+    const excluded = this.excludedQwenModelsForCurrentProfile();
+    try {
+      await driver.openMenu();
+      let entries = await driver.options();
+      const checkEntries = (list: typeof entries): boolean => {
+        const disabledIndices = new Set<number>();
+        list.forEach((entry, idx) => {
+          if (entry.disabled) disabledIndices.add(idx);
+        });
+        return chooseNewestQwenFlagshipModel(
+          list.map((entry) => entry.label),
+          { excludedLabels: excluded, disabledIndices },
+        ) !== undefined;
+      };
+      if (checkEntries(entries)) return true;
+      if (driver.expandMoreModels) {
+        const expanded = await driver.expandMoreModels().catch(() => false);
+        if (expanded) {
+          entries = await driver.options();
+          if (checkEntries(entries)) return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      await driver.closeMenu();
+    }
+  }
+
+  private async throwQwenLimitOrFallback(page: Page, noticeText: string): Promise<never> {
+    const limitedModel = extractQwenLimitedModelName(noticeText) ?? this.activeQwenModelLabel;
+    if (limitedModel) {
+      const marked = this.markQwenModelExhausted(limitedModel);
+      if (await this.hasAnotherAvailableQwenModel(page)) {
+        throw new QwenModelExhaustedFallbackError(marked, noticeText);
+      }
+      throw new QwenQuotaExceededError(
+        `Qwen AI đã hết hạn mức sử dụng hiện tại (${noticeText.slice(0, 140)}). Hãy đổi tài khoản hoặc AI khác.`,
+        { limitedModel: marked },
+      );
+    }
+    throw new QwenQuotaExceededError(
+      `Qwen AI đã hết hạn mức sử dụng hiện tại (${noticeText.slice(0, 140)}). Hãy đổi tài khoản hoặc AI khác.`,
+    );
+  }
+
+  private async ensureQwenModelAndToolsDisabled(page: Page): Promise<void> {
+    const picker = this.selectors.modelPicker;
+    if (!picker) return;
+    const qwenDriver = this.createQwenModelDriver(page, 4_000);
+    if (!qwenDriver) return;
+    const excluded = this.excludedQwenModelsForCurrentProfile();
+
+    try {
+      let modelResult = await ensureNewestQwenFlagshipModel(qwenDriver, { excludedLabels: excluded });
+      let activeLabel = (await this.readModelLabel(page, picker)).trim();
+      const targetKey = normalizeQwenModelKey(modelResult.label);
+      const matchesTarget = (seen: string): boolean => {
+        const seenKey = normalizeQwenModelKey(seen);
+        return Boolean(seenKey) && !excluded.has(seenKey) && (!targetKey || seenKey === targetKey);
+      };
+      if (!matchesTarget(activeLabel)) {
+        await delay(300);
+        modelResult = await ensureNewestQwenFlagshipModel(qwenDriver, { excludedLabels: excluded });
+        activeLabel = (await this.readModelLabel(page, picker)).trim();
+      }
+      if (!matchesTarget(activeLabel)) {
+        throw new Error(
+          `Không thể chuyển Qwen AI sang model ${modelResult.label || "khả dụng"} (hiện vẫn là "${activeLabel || "không rõ"}").`,
+        );
+      }
+      this.activeQwenModelLabel = activeLabel || modelResult.label;
+    } finally {
+      await qwenDriver.closeMenu();
+    }
+
+    // Critical verified behavior: Qwen enables "Tools" (`code_interpreter`) by default.
+    // Leaving it ON causes Qwen4-Max to loop Python Code Interpreter 10+ times (>120s)
+    // checking placeholders like ⟦TN_1⟧. Always force Tools OFF before translating.
+    try {
+      const selectModeBtn = typeof page.getByRole === "function"
+        ? page.getByRole("button", { name: "Select Mode", exact: true }).first()
+        : undefined;
+      const modeButton = (selectModeBtn && (await selectModeBtn.isVisible().catch(() => false)))
+        ? selectModeBtn
+        : await firstVisible(page, [
+            '[aria-label="Select Mode"]',
+            'button[aria-label="Select Mode"]',
+            'div[role="button"][aria-label="Select Mode"]',
+            'main button:has-text("Select Mode")',
+            'main [role="button"]:has-text("Select Mode")',
+          ]);
+      if (modeButton) {
+        await modeButton.click({ timeout: 5_000 });
+        await delay(250);
+        const toolsSwitch = await firstVisible(page, [
+          '.mode-select-dropdown-menu [role="switch"]',
+          'div[role="menu"] [role="switch"]',
+          '[role="switch"]',
+        ]);
+        if (toolsSwitch) {
+          const checked = await toolsSwitch.getAttribute("aria-checked").catch(() => null);
+          if (checked === "true") {
+            await toolsSwitch.click({ timeout: 3_000 });
+            await delay(200);
+          }
+        }
+        await page.keyboard.press("Escape").catch(() => undefined);
+        await delay(150);
+      }
+    } catch {
+      await page.keyboard.press("Escape").catch(() => undefined);
+    }
+  }
+
+  private async setQwenReasoningMode(page: Page, enabled: boolean): Promise<boolean> {
+    const targetMode = enabled ? "Thinking" : "Fast";
+    const labelLocator = await firstVisible(page, [
+      ".qwen-thinking-selector .qwen-chat-v2-dropdown-menu-select-label",
+      ".qwen-thinking-selector .qwen-chat-v2-dropdown-menu-select",
+    ]);
+    if (!labelLocator) return false;
+    const currentText = (await labelLocator.innerText().catch(() => "")).trim();
+    if (new RegExp(`^${targetMode}$`, "iu").test(currentText)) {
+      return true;
+    }
+
+    await labelLocator.click({ timeout: 5_000 }).catch(() => undefined);
+    await delay(250);
+    const items = page.locator('div.qwen-chat-v2-dropdown-menu-popup[role="menu"] div[role="menuitem"].qwen-chat-v2-dropdown-menu-item');
+    const count = await items.count().catch(() => 0);
+    let clicked = false;
+    for (let index = 0; index < count; index += 1) {
+      const item = items.nth(index);
+      const itemLabel = (await item.locator("span.qwen-chat-v2-dropdown-menu-item-label").innerText().catch(() => ""))
+        || (await item.innerText().catch(() => ""));
+      if (new RegExp(`\\b${targetMode}\\b`, "iu").test(itemLabel.trim())) {
+        await item.click({ timeout: 5_000 }).catch(() => undefined);
+        await delay(250);
+        clicked = true;
+        break;
+      }
+    }
+    await page.keyboard.press("Escape").catch(() => undefined);
+    if (!clicked) return false;
+    const afterText = (await labelLocator.innerText().catch(() => "")).trim();
+    return new RegExp(targetMode, "iu").test(afterText);
+  }
+
   public async setReasoning(enabled: boolean): Promise<boolean> {
+    if (this.provider === "qwen") {
+      const page = this.page;
+      if (!page || page.isClosed()) return false;
+      return this.setQwenReasoningMode(page, enabled);
+    }
     if (this.provider !== "chatgpt") return false;
     const page = this.page;
     if (!page || page.isClosed()) return false;

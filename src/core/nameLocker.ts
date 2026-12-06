@@ -1,8 +1,18 @@
 import { sify, tify } from 'chinese-conv';
 
+const CHINESE_LOOKALIKE_VARIANTS: Readonly<Record<string, string>> = {
+  '淩': '凌',
+  '啓': '启',
+  '衛': '卫',
+  '眞': '真',
+  '爲': '为',
+  '裏': '里',
+};
+
 /** Matching key only; never use this value to rewrite the original story or merge identities. */
 export function normalizeChineseNameForMatching(text: string): string {
-  return sify(text.trim().normalize('NFC'));
+  const simplified = sify(text.trim().normalize('NFC'));
+  return simplified.replace(/[淩啓衛眞爲裏]/gu, (ch) => CHINESE_LOOKALIKE_VARIANTS[ch] ?? ch);
 }
 
 export interface LockableEntity {
@@ -12,7 +22,7 @@ export interface LockableEntity {
   vietnamese?: string;
   zh?: string;
   vi?: string;
-  aliases?: readonly (string | { zh: string; viDisplay?: string })[];
+  aliases?: readonly (string | { zh: string; viDisplay?: string; parentVi?: string })[];
   ambiguous?: boolean;
 }
 
@@ -39,7 +49,55 @@ const NON_LOCKABLE_WORDS = new Set([
   '学校', '學校', '招待所', '饭店', '飯店', '供销社', '食堂',
   '家属院', '家屬院', '筒子楼', '筒子樓', '卫生所', '衛生所', '卫生院', '衛生院',
   '火车站', '火車站', '车站', '車站', '机场', '機場', '码头', '碼頭',
+  // Common facility nouns & bare official/teacher titles that must never be locked standalone
+  '运输公司', '運輸公司', '机械厂', '機械廠', '纺织厂', '紡織廠', '布厂', '布廠',
+  '仓库', '倉庫', '水库', '水庫', '车队', '車隊', '郊区', '郊區', '车厢', '車廂',
+  '科长', '科長', '处长', '處長', '局长', '局長', '市长', '市長', '副市长', '副市長',
+  '厂长', '廠長', '副厂长', '副廠長', '书记', '書記', '主任', '副主任',
+  '队长', '隊長', '副队长', '副隊長', '干事', '幹事', '秘书', '秘書', '老师', '老師',
 ]);
+
+// Everyday 2-character Chinese words/titles that must NEVER be auto-created by slicing a 3-char person name
+const AUTO_SHORT_COMMON_WORDS = new Set([
+  '同学', '时间', '空间', '东西', '石头', '初夏', '时候', '今天', '明天', '昨天', '现在',
+  '孩子', '姑娘', '小伙', '伙子', '先生', '小姐', '夫人', '太太', '大夫', '老师', '教授',
+  '经理', '厂长', '主任', '书记', '队长', '领导', '大家', '自己', '可能', '应该', '问题',
+  '工作', '生活', '地方', '朋友', '家人', '大爷', '大娘', '阿姨', '叔叔', '婶子', '嫂子',
+  '爷爷', '奶奶', '姥爷', '姥姥', '老大', '老二', '老三', '老四', '胡同', '小院', '明白',
+  '高兴', '舒服', '安静', '知道', '觉得', '看到', '听到', '过去', '出来', '进去', '起来',
+  '回来', '回去', '东西', '事情', '办法', '声音', '眼神', '脸色', '房间', '门口', '厨房',
+  '院子', '外面', '里面', '身边', '身后', '头上', '脸上', '地上', '半天', '经济', '发展',
+]);
+
+/**
+ * Derives the 2-character given-name alias from a standard 3-character Chinese personal name
+ * (e.g. "陆时淮" / "Lục Thời Hoài" -> { shortZh: "时淮", shortVi: "Thời Hoài" }),
+ * rejecting common everyday 2-char Chinese words so they never turn into ghost locks.
+ */
+export function deriveAutoShortNameAlias(
+  fullZh: string,
+  fullVi: string,
+): { shortZh: string; shortVi: string } | null {
+  const zh = (fullZh || '').trim();
+  const vi = (fullVi || '').trim();
+  if (!zh || !vi || zh.length !== 3 || /[（(]/u.test(zh) || /[（(]/u.test(vi)) return null;
+  const viParts = vi.split(/\s+/);
+  if (viParts.length !== 3) return null;
+
+  const shortZh = zh.slice(1);
+  const shortVi = viParts.slice(1).join(' ');
+  const simplifiedShort = normalizeChineseNameForMatching(shortZh);
+  if (
+    NON_LOCKABLE_WORDS.has(shortZh) ||
+    NON_LOCKABLE_WORDS.has(simplifiedShort) ||
+    shortZh.endsWith('家') ||
+    AUTO_SHORT_COMMON_WORDS.has(simplifiedShort)
+  ) {
+    return null;
+  }
+
+  return { shortZh, shortVi };
+}
 
 /**
  * Replaces recognized Chinese proper names with bracketed Vietnamese placeholders
@@ -52,6 +110,7 @@ const NON_LOCKABLE_WORDS = new Set([
 export function lockNamesInSource(
   sourceText: string,
   entities: readonly LockableEntity[],
+  skipLockForms: readonly string[] = [],
 ): LockResult {
   if (!sourceText || !entities || entities.length === 0) {
     return {
@@ -149,12 +208,13 @@ export function lockNamesInSource(
     }
 
     // For 3-character person names (e.g. "陆时淮" -> "Lục Thời Hoài"), also register given-name alias ("时淮" -> "Thời Hoài")
-    const viParts = ent.vietnamese.trim().split(/\s+/);
+    // unless that 2-char string is a common everyday Chinese noun/title
     const isPerson = !ent.category || ent.category === 'character';
-    if (isPerson && ent.chinese.length === 3 && viParts.length === 3 && !parenMatch) {
-      const givenZh = ent.chinese.slice(1);
-      const givenVi = viParts.slice(1).join(' ');
-      addKey(givenZh, givenVi);
+    if (isPerson && !parenMatch) {
+      const derived = deriveAutoShortNameAlias(ent.chinese, ent.vietnamese);
+      if (derived) {
+        addKey(derived.shortZh, derived.shortVi);
+      }
     }
     if (ent.aliases?.length) {
       for (const alias of ent.aliases) {
@@ -197,12 +257,12 @@ export function lockNamesInSource(
     }
   }
 
-  // Match observed mixed-script spellings as well. chinese-conv maps UTF-16
-  // characters one for one; retain an explicit length guard before using offsets.
-  const normalizedSource = sify(sourceText);
+  // Match observed mixed-script & lookalike spellings as well. chinese-conv and
+  // CHINESE_LOOKALIKE_VARIANTS map UTF-16 code units one for one; retain an explicit length guard.
+  const normalizedSource = normalizeChineseNameForMatching(sourceText);
   if (normalizedSource.length === sourceText.length) {
     for (const entry of [...replacementMap.values()]) {
-      const key = sify(entry.chinese);
+      const key = normalizeChineseNameForMatching(entry.chinese);
       let offset = normalizedSource.indexOf(key);
       while (offset !== -1) {
         const spelling = sourceText.slice(offset, offset + key.length);
@@ -214,20 +274,46 @@ export function lockNamesInSource(
     }
   }
 
-  // Sort by Chinese length descending
+  // Collect expired/skipped full forms so shorter auto-aliases never match inside them (e.g. 郁心妍 -> 郁⟦Tâm Nghiên⟧)
+  const skipSet = new Set<string>();
+  for (const rawSkip of skipLockForms) {
+    const trimmed = (rawSkip || '').trim();
+    if (trimmed.length >= 2 && !replacementMap.has(trimmed)) {
+      skipSet.add(trimmed);
+    }
+  }
+  if (normalizedSource.length === sourceText.length && skipSet.size > 0) {
+    for (const sForm of [...skipSet]) {
+      const key = normalizeChineseNameForMatching(sForm);
+      let offset = normalizedSource.indexOf(key);
+      while (offset !== -1) {
+        const spelling = sourceText.slice(offset, offset + key.length);
+        if (!replacementMap.has(spelling)) {
+          skipSet.add(spelling);
+        }
+        offset = normalizedSource.indexOf(key, offset + key.length);
+      }
+    }
+  }
+
+  // Sort by Chinese length descending across both replacement keys and skipped forms
   const sortedEntries = Array.from(replacementMap.values()).sort(
     (a, b) => b.chinese.length - a.chinese.length,
   );
+  const allPatternKeys = [
+    ...sortedEntries.map((entry) => entry.chinese),
+    ...Array.from(skipSet),
+  ].sort((a, b) => b.length - a.length);
 
   let totalLocked = 0;
   const usedKeys = new Set<string>();
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const pattern = sortedEntries.length
-    ? new RegExp(`⟦[^⟦⟧\\n]*⟧|${sortedEntries.map((entry) => escape(entry.chinese)).join('|')}`, 'gu')
+  const pattern = allPatternKeys.length
+    ? new RegExp(`⟦[^⟦⟧\\n]*⟧|${allPatternKeys.map((key) => escape(key)).join('|')}`, 'gu')
     : undefined;
   const resultText = pattern ? sourceText.replace(pattern, (match) => {
-    // Preserve existing locks and never match inside a name inserted earlier.
-    if (match.startsWith('⟦')) return match;
+    // Preserve existing locks and never lock inside expired/skipped forms
+    if (match.startsWith('⟦') || skipSet.has(match)) return match;
     const entry = replacementMap.get(match);
     if (!entry) return match;
     totalLocked += 1;
@@ -241,6 +327,78 @@ export function lockNamesInSource(
     lockedCount: totalLocked,
     lockedEntities: lockedEntitiesUsed,
   };
+}
+
+const REVERSED_TITLE_MODIFIER_EXCLUSIONS = new Set([
+  'Phó', 'Lão', 'Tiểu', 'Đại', 'Tổng', 'Trưởng', 'Nguyên', 'Cựu', 'Tân', 'Bí', 'Chủ', 'Ủy',
+]);
+
+const REVERSED_TITLE_POSTFIX_LIST = [
+  'phó thị trưởng', 'thị trưởng', 'phó chủ nhiệm', 'chủ nhiệm', 'phó xưởng trưởng', 'xưởng trưởng',
+  'phó xử trưởng', 'xử trưởng', 'phó xứ trưởng', 'xứ trưởng', 'phó cục trưởng', 'cục trưởng',
+  'phó khoa trưởng', 'khoa trưởng', 'phó đội trưởng', 'đội trưởng', 'phó bí thư', 'bí thư',
+  'thư ký', 'cán sự',
+];
+
+const REVERSED_TITLE_POSTFIX_PATTERN = new RegExp(
+  `(?<![\\p{L}\\p{N}])([\\p{Lu}][\\p{Ll}]+)\\s+(${REVERSED_TITLE_POSTFIX_LIST.map((t) => t.replace(/\s+/gu, '\\s+')).join('|')})(?![\\p{L}\\p{N}])`,
+  'gu',
+);
+
+const MID_SENTENCE_TITLE_PREFIX_PATTERN = new RegExp(
+  `(?<=[\\p{Ll},]\\s+)(Cô|Thầy|Chú|Bác|Thím|Khoa trưởng|Xử trưởng|Xứ trưởng|Cục trưởng|Đội trưởng|Phó đội trưởng|Chủ nhiệm|Phó chủ nhiệm|Phó thị trưởng|Thị trưởng|Xưởng trưởng|Phó xưởng trưởng|Thư ký|Cán sự)\\s+([\\p{Lu}][\\p{Ll}]+)(?![\\p{L}\\p{N}])`,
+  'gu',
+);
+
+/**
+ * Normalizes Vietnamese capitalization and reversed `[Surname] + [title]` artifacts
+ * after unlocking `⟦...⟧` tokens without mutating valid proper names or sentence starts.
+ */
+export function normalizeVietnameseCapitalization(text: string): string {
+  if (!text) return '';
+
+  let result = text;
+
+  // 1. Flip leftover reversed Chinese-order "[Surname] + [title]" phrases
+  result = result.replace(REVERSED_TITLE_POSTFIX_PATTERN, (match, surname: string, title: string, offset: number, full: string) => {
+    if (REVERSED_TITLE_MODIFIER_EXCLUSIONS.has(surname)) return match;
+    const before = full.slice(Math.max(0, offset - 3), offset);
+    const isMidSentence = /[\p{Ll},]\s+$/u.test(before);
+    const titleWords = title.trim().toLowerCase();
+    const formattedTitle = isMidSentence
+      ? titleWords
+      : titleWords.charAt(0).toUpperCase() + titleWords.slice(1);
+    return `${formattedTitle} ${surname}`;
+  });
+
+  // 2. Lowercase common facility nouns & compounds in mid-sentence (never when followed by a proper name)
+  result = result
+    .replace(/(?<![\p{L}\p{N}])Ngoại Ô Kinh Thành(?![\p{L}\p{N}])/gu, 'ngoại ô Kinh Thành')
+    .replace(/Công ty Vận tải nhỏ/gu, 'công ty vận tải nhỏ')
+    .replace(/(?<=[\p{Ll},]\s+)Công ty Vận tải(?!\s+\p{Lu})(?![\p{L}])/gu, 'công ty vận tải')
+    .replace(/(?<=[\p{Ll},]\s+)Xưởng vải(?!\s+\p{Lu})(?![\p{L}])/gu, 'xưởng vải')
+    .replace(/(?<=[\p{Ll},]\s+)Tổ Cấp Liệu(?![\p{L}])/gu, 'tổ cấp liệu')
+    .replace(/(?<=[\p{Ll},]\s+)Phân xưởng Nhiệt luyện(?![\p{L}])/gu, 'phân xưởng nhiệt luyện')
+    .replace(/(?<=^|[.!?…“"—]\s+)Thủy Khố(?![\p{L}])/gmu, 'Thủy khố')
+    .replace(/(?<=[\p{Ll},]\s+)Thủy Khố(?![\p{L}])/gu, 'thủy khố')
+    .replace(/(?<=[\p{Ll},]\s+)Kho hàng(?!\s+\p{Lu})(?![\p{L}])/gu, 'kho hàng')
+    .replace(/(?<=[\p{Ll},]\s+)Ngoại ô(?!\s+\p{Lu})(?![\p{L}])/gu, 'ngoại ô')
+    .replace(/(?<=[\p{Ll},]\s+)Đội xe(?!\s+(?:\d|\p{Lu}))(?![\p{L}])/gu, 'đội xe')
+    .replace(/(?<=[\p{Ll},]\s+)Nhà máy(?!\s+(?:\p{Lu}|thứ\b|số\b|dệt\b))(?![\p{L}])/gu, 'nhà máy');
+
+  // 3. Lowercase titles/honorifics + surname when sitting mid-sentence
+  result = result.replace(
+    MID_SENTENCE_TITLE_PREFIX_PATTERN,
+    (_match, title: string, surname: string) => `${title.toLowerCase()} ${surname}`,
+  );
+
+  // 4. Lowercase "Bí thư lão thành" / "Lão bí thư" -> natural mid-sentence casing
+  result = result
+    .replace(/(?<=^|[.!?…“"—]\s+)Bí thư lão thành(?![\p{L}])/gmu, 'Lão bí thư')
+    .replace(/(?<=[\p{Ll},]\s+)[Bb]í thư lão thành(?![\p{L}])/gu, 'lão bí thư')
+    .replace(/(?<=[\p{Ll},]\s+)Lão bí thư(?![\p{L}])/gu, 'lão bí thư');
+
+  return result;
 }
 
 /**
@@ -261,6 +419,9 @@ export function unlockNamesInTranslation(translatedText: string): string {
 
   // 3. Normalize multiple horizontal spaces into a single space (preserving newlines)
   result = result.replace(/([^\S\r\n]){2,}/gu, ' ');
+
+  // 4. Normalize Vietnamese capitalization & leftover reversed titles
+  result = normalizeVietnameseCapitalization(result);
 
   return result;
 }
@@ -315,6 +476,39 @@ export function enforceLockedEntities(
         }
         return match;
       });
+    } else if (parts.length === 2) {
+      const canonicalSurname = parts[0]!;
+      const givenWord = parts[1]!;
+      const escapedSurname = canonicalSurname.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+      const escapedGiven = givenWord.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
+      // 2a. Fix capitalized 2-word reversal (e.g. "Hạ Lâm" -> "Lâm Hạ") unless it exists as another valid character
+      if (/^\p{Lu}/u.test(canonicalSurname) && /^\p{Lu}/u.test(givenWord)) {
+        const reversedPattern = new RegExp(
+          `(⟦\\s*)?(?<![\\p{L}\\p{N}])(${escapedGiven})\\s+(${escapedSurname})(?![\\p{L}\\p{N}])(\\s*⟧)?`,
+          'gu',
+        );
+        result = result.replace(reversedPattern, (match, openB, _gv, _sn, closeB) => {
+          const reversedCandidate = `${givenWord} ${canonicalSurname}`.toLowerCase();
+          if (!validFullNames.has(reversedCandidate)) {
+            return `${openB || ''}${canonicalSurname} ${givenWord}${closeB || ''}`;
+          }
+          return match;
+        });
+      }
+
+      // 2b. Inside brackets ⟦...⟧, guard 2-word names against wrong-surname drift (e.g. ⟦Trần Hạ⟧ -> ⟦Lâm Hạ⟧)
+      const bracketed2WordPattern = new RegExp(
+        `⟦\\s*(\\b[\\p{Lu}][\\p{Ll}]+)\\s+(${escapedGiven})\\s*⟧`,
+        'gu',
+      );
+      result = result.replace(bracketed2WordPattern, (match, wrongSurname, gv) => {
+        const fullCandidate = `${wrongSurname} ${gv}`.toLowerCase();
+        if (!validFullNames.has(fullCandidate)) {
+          return `⟦${canonicalSurname} ${gv}⟧`;
+        }
+        return match;
+      });
     }
 
     // 3. Catch English name drift for Chinese characters (e.g. "From Phi" for "Từ Phi")
@@ -340,9 +534,6 @@ export function enforceLockedEntities(
     const vi = e.vietnamese || e.vi;
     return zh === '蘭城' || zh === '兰城' || vi === 'Lan Thành';
   });
-  if (hasLanThanhLock) {
-    result = result.replace(/\b(?:Lan Châu|Lân Thành)\b/g, 'Lan Thành');
-  }
   if (hasLanThanhLock) {
     result = result.replace(/\b(?:Lan Châu|Lân Thành)\b/g, 'Lan Thành');
   }

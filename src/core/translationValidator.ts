@@ -165,7 +165,7 @@ export function findCrossTranslationRepetition(
   return null;
 }
 
-function chapterHeaderNumbers(value: string): number[] {
+export function chapterHeaderNumbers(value: string): number[] {
   const numbers: number[] = [];
   for (const line of value.split(/\r\n|\r|\n/u)) {
     const header = parseChapterHeaderLine(line);
@@ -178,7 +178,7 @@ function chapterHeaderNumbers(value: string): number[] {
   return numbers;
 }
 
-function proseParagraphCount(value: string): number {
+export function proseParagraphCount(value: string): number {
   return value.split(/\r\n|\r|\n/u).filter((line) => {
     const trimmed = line.trim();
     return trimmed.length > 0 && !parseChapterHeaderLine(trimmed);
@@ -187,6 +187,153 @@ function proseParagraphCount(value: string): number {
 
 function sentenceEndingCount(value: string): number {
   return value.match(/[.!?。！？…]+/gu)?.length ?? 0;
+}
+
+export interface GenderConsistencyEntity {
+  id?: string;
+  zh?: string;
+  chinese?: string;
+  vi?: string;
+  vietnamese?: string;
+  gender?: string;
+  role?: string;
+  category?: string;
+  aliases?: readonly (string | { zh?: string; viDisplay?: string })[];
+}
+
+export interface GenderTitleConflict {
+  entityVi: string;
+  entityZh: string;
+  expectedGender: 'male' | 'female';
+  role?: string;
+  conflictText: string;
+  start: number;
+  end: number;
+}
+
+const MALE_TITLE_PREFIXES_ON_FEMALE = '(?:thầy\\s+giáo|thầy|ông|tiên\\s+sinh|lão\\s+gia|công\\s+tử|thiếu\\s+gia|sư\\s+huynh|sư\\s+đệ)';
+const FEMALE_TITLE_PREFIXES_ON_MALE = '(?:cô\\s+giáo|bà|thím|dì|phu\\s+nhân|nữ\\s+sĩ)';
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+/**
+ * Checks translated prose against locked character genders (`female` vs `male`) to catch
+ * conflicting titles directly attached to a character name/unique surname (e.g., `thầy Tào`
+ * for a locked `female` teacher, or `cô giáo X` / `bà X` for a locked `male` character).
+ */
+export function findGenderTitleMismatches(
+  translatedText: string,
+  entities: readonly GenderConsistencyEntity[],
+): GenderTitleConflict[] {
+  if (!translatedText || !entities || entities.length === 0) return [];
+
+  const characters = entities.filter(
+    (e) =>
+      (!e.category || e.category === 'character') &&
+      (e.gender === 'female' || e.gender === 'male'),
+  );
+  if (characters.length === 0) return [];
+
+  // Map Vietnamese surname -> set of genders in present entities so bare surnames are only checked when gender-unique
+  const gendersBySurname = new Map<string, Set<string>>();
+  for (const ent of entities) {
+    if (ent.category && ent.category !== 'character') continue;
+    const vi = (ent.vi || ent.vietnamese || '').trim();
+    const g = ent.gender || 'unknown';
+    const firstWord = vi.split(/\s+/)[0]?.toLowerCase() || '';
+    const words = vi.split(/\s+/);
+    const titleHonorificMatch = /^(?:cô|thầy|chú|bác|thím|ông|bà|khoa trưởng|xử trưởng|xứ trưởng|cục trưởng|đội trưởng|phó thị trưởng|thị trưởng|chủ nhiệm|phó chủ nhiệm|lão)\s+([^\s]+)$/iu.exec(vi);
+    const surnameKey = titleHonorificMatch
+      ? titleHonorificMatch[1]!.toLowerCase()
+      : words.length >= 2 && words.length <= 4
+        ? firstWord
+        : '';
+    if (surnameKey) {
+      const set = gendersBySurname.get(surnameKey) ?? new Set<string>();
+      set.add(g);
+      gendersBySurname.set(surnameKey, set);
+    }
+  }
+
+  const conflicts: GenderTitleConflict[] = [];
+  const seenOffsets = new Set<string>();
+
+  for (const ent of characters) {
+    const vi = (ent.vi || ent.vietnamese || '').trim();
+    const zh = (ent.zh || ent.chinese || '').trim();
+    const expectedGender = ent.gender as 'male' | 'female';
+    if (!vi) continue;
+
+    const targetNames = new Set<string>();
+    const fullNameClean = vi.replace(/^[côthầy]+\s+/iu, '').trim();
+    const words = vi.split(/\s+/);
+    const titleHonorificMatch = /^(?:cô|thầy)\s+([^\s]+)$/iu.exec(vi);
+
+    if (words.length >= 2 && !titleHonorificMatch) {
+      targetNames.add(vi);
+    }
+    if (titleHonorificMatch) {
+      const bareSurname = titleHonorificMatch[1]!;
+      const genders = gendersBySurname.get(bareSurname.toLowerCase());
+      if (genders && genders.size === 1 && genders.has(expectedGender)) {
+        targetNames.add(bareSurname);
+      }
+    } else if (words.length >= 2 && words.length <= 4) {
+      const surname = words[0]!;
+      const genders = gendersBySurname.get(surname.toLowerCase());
+      if (
+        genders &&
+        genders.size === 1 &&
+        genders.has(expectedGender) &&
+        /(?:giáo viên|cô giáo|thầy giáo|dạy|môn|sư|chủ nhiệm|hiệu trưởng)/iu.test(ent.role || '')
+      ) {
+        targetNames.add(surname);
+      }
+    }
+    for (const a of ent.aliases || []) {
+      const aVi = typeof a === 'string' ? '' : (a.viDisplay || '').trim();
+      if (aVi && aVi.split(/\s+/).length >= 2) targetNames.add(aVi);
+    }
+    if (fullNameClean && fullNameClean.split(/\s+/).length >= 2) {
+      targetNames.add(fullNameClean);
+    }
+
+    if (targetNames.size === 0) continue;
+    const escapedTargets = Array.from(targetNames)
+      .sort((a, b) => b.length - a.length)
+      .map(escapeRegexLiteral)
+      .join('|');
+
+    const pattern = expectedGender === 'female'
+      ? new RegExp(`(?<![\\p{L}\\p{N}])(${MALE_TITLE_PREFIXES_ON_FEMALE})\\s+(${escapedTargets})(?![\\p{L}\\p{N}])`, 'giu')
+      : new RegExp(`(?<![\\p{L}\\p{N}])(${FEMALE_TITLE_PREFIXES_ON_MALE})\\s+(${escapedTargets})(?![\\p{L}\\p{N}])`, 'giu');
+
+    for (const match of translatedText.matchAll(pattern)) {
+      const idx = match.index ?? -1;
+      if (idx < 0) continue;
+      // Guard against valid possessive/genitive expressions right before the title (e.g. "bố của ...", "chồng của ...")
+      const before = translatedText.slice(Math.max(0, idx - 20), idx).toLowerCase();
+      if (/(?:của|chồng|vợ|bố|mẹ|con|cháu)\s+$/u.test(before)) continue;
+
+      const key = `${idx}:${idx + match[0].length}`;
+      if (seenOffsets.has(key)) continue;
+      seenOffsets.add(key);
+
+      conflicts.push({
+        entityVi: vi,
+        entityZh: zh,
+        expectedGender,
+        role: ent.role,
+        conflictText: match[0],
+        start: idx,
+        end: idx + match[0].length,
+      });
+    }
+  }
+
+  return conflicts;
 }
 
 export function validateTranslation(

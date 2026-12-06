@@ -90,7 +90,7 @@ function isCancellation(error: unknown): boolean {
  */
 function isClosedPageClientError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return /(?:target\s+(?:page(?:,\s*context)?\s+or\s+browser|page|context|browser)\s+(?:has\s+been\s+)?closed|(?:page|context|browser)\s+has\s+been\s+closed|target\s+closed)/iu
+  return /(?:target\s+(?:page(?:,\s*context)?\s+or\s+browser|page|context|browser)\s+(?:has\s+been\s+)?closed|(?:page|context|browser)\s+has\s+been\s+closed|target\s+closed|ERR_ABORTED[\s\S]*frame\s+was\s+detached)/iu
     .test(error.message);
 }
 

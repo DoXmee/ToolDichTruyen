@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,16 +12,18 @@ import { validateTranslation } from '../../src/core/translationValidator';
 import { mergeStoryMemory } from '../../src/core/storyMemory';
 import { autoExtractStoryMemory } from '../../src/core/storyMemoryExtractor';
 
-describe('Story Bible v2 LIVE Real Execution Test with ChatGPT Web', () => {
+const realProfile = path.join(
+  process.env.APPDATA || '',
+  'tool-dich-truyen',
+  'chatgpt-browser-profile',
+);
+const live = process.env.RUN_CHATGPT_LIVE === '1' && existsSync(realProfile) ? describe : describe.skip;
+
+live('Story Bible v2 LIVE Real Execution Test with ChatGPT Web', () => {
   it(
     'executes a real end-to-end translation with live ChatGPT Web using Story Bible v2',
     { timeout: 300_000 },
     async () => {
-      const realProfile = path.join(
-        process.env.APPDATA || '',
-        'tool-dich-truyen',
-        'chatgpt-browser-profile',
-      );
       console.log('\n[LIVE TEST] 1. Preparing test environment with real profile:', realProfile);
 
       const userData = await mkdtemp(path.join(tmpdir(), 'tool-dich-truyen-story-bible-live-'));

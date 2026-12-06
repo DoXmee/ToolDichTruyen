@@ -8,7 +8,7 @@ if(hash(await fs.readFile(baseline))!==info.archiveHash)throw Error('Baseline ch
 await esbuild.build({entryPoints:['src/main/translation/TranslationPipelineV3.ts'],outfile:path.join(stage,'out/main/translation-v3.cjs'),bundle:true,platform:'node',format:'cjs',target:'node22'});
 await esbuild.build({entryPoints:['src/main/storySources/StorySourceService.ts'],outfile:path.join(stage,'out/main/story-source-step1.cjs'),bundle:true,platform:'node',format:'cjs',target:'node22',external:['playwright-core']});
 const parse=s=>parser.parse(s,{sourceType:'module'}),mainFile=path.join(stage,'out/main/index.js');let main=await fs.readFile(mainFile,'utf8');const edits=[];
-const replace=(source,a,b)=>{if(source.split(a).length!==2)throw Error('Expected unique anchor '+a.slice(0,90));return source.replace(a,b);};
+const replace=(source,a,b)=>{if(source.split(a).length!==2)throw Error('Expected unique anchor '+a.slice(0,90));return source.replace(a,()=>b);};
 
 // 1. IPC CHANNELS
 main=replace(main,'geminiApiTestKey: "story-tool:gemini-api:test-key",','geminiApiTestKey: "story-tool:gemini-api:test-key",\n  deepseekApiGetConfig: "story-tool:deepseek-api:get-config",\n  deepseekApiSetConfig: "story-tool:deepseek-api:set-config",\n  deepseekApiTestKey: "story-tool:deepseek-api:test-key",\n  deepseekApiCheckBalance: "story-tool:deepseek-api:check-balance",');
@@ -1071,7 +1071,808 @@ edits.push({start:send.start,end:send.end,text:newSendAndWait});
 edits.push({start:call.start,end:call.end,text:newCallGeminiApi});
 if(edits.length!==5)throw Error('Expected exactly memory, restart and upgraded API send/call patches, got '+edits.length);
 for(const e of edits.sort((a,b)=>b.start-a.start))main=main.slice(0,e.start)+e.text+main.slice(e.end);
-main='const pipelineV3 = (await import("./translation-v3.cjs")).default;\n'+main;parse(main);await fs.writeFile(mainFile,main);
+
+// 14. QWEN AI WEB + 5-PROVIDER ORDER + RPM COOLDOWN
+main = replace(
+  main,
+  "\"SELECT host_key, name FROM cookies WHERE host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%' OR host_key LIKE '%google%' OR host_key LIKE '%deepseek%' OR host_key LIKE '%kimi%' OR host_key LIKE '%moonshot%'\"",
+  "\"SELECT host_key, name FROM cookies WHERE host_key LIKE '%chatgpt%' OR host_key LIKE '%openai%' OR host_key LIKE '%google%' OR host_key LIKE '%deepseek%' OR host_key LIKE '%kimi%' OR host_key LIKE '%moonshot%' OR host_key LIKE '%qwen%'\""
+);
+main = replace(
+  main,
+  '} else if (provider === "gemini") {\n        if (hasCookieForHost("google.com", ["SID", "__Secure-1PSID", "SSID", "__Secure-3PSID"])) {\n          result.hasEvidence = true;\n        }\n      }',
+  '} else if (provider === "gemini") {\n        if (hasCookieForHost("google.com", ["SID", "__Secure-1PSID", "SSID", "__Secure-3PSID"])) {\n          result.hasEvidence = true;\n        }\n      } else if (provider === "qwen") {\n        if (hasCookieForHost("qwen.ai", ["token", "access_token", "refresh_token", "auth_token", "session", "ticket", "login_aliyunid_ticket"])) {\n          result.hasEvidence = true;\n        }\n      }'
+);
+main = replace(
+  main,
+  'class AiAccountRotatedError extends Error {',
+  `function isQwenMaxFlagshipLabel(label) {
+  return /\\bqwen\\s*\\d+(?:\\.\\d+)?(?:\\.\\d+)?[-\\s]*max\\b/iu.test((label ?? "").trim());
+}
+function qwenModelVersion(label) {
+  const match = /\\bqwen\\s*(\\d+(?:\\.\\d+)?)/iu.exec((label ?? "").trim());
+  if (!match?.[1]) return 0;
+  const parsed = Number.parseFloat(match[1]);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+function chooseNewestQwenFlagshipModel(labels) {
+  let bestMaxIndex;
+  let bestMaxVersion = -1;
+  let bestPlusIndex;
+  let bestPlusVersion = -1;
+  for (let index = 0; index < labels.length; index += 1) {
+    const label = (labels[index] ?? "").trim();
+    if (!label) continue;
+    const version = qwenModelVersion(label);
+    if (isQwenMaxFlagshipLabel(label)) {
+      if (version > bestMaxVersion) {
+        bestMaxVersion = version;
+        bestMaxIndex = index;
+      }
+    } else if (/\\bqwen\\s*\\d+(?:\\.\\d+)?[-\\s]*plus\\b/iu.test(label) && !/omni/iu.test(label)) {
+      if (version > bestPlusVersion) {
+        bestPlusVersion = version;
+        bestPlusIndex = index;
+      }
+    }
+  }
+  return bestMaxIndex ?? bestPlusIndex;
+}
+async function ensureNewestQwenFlagshipModel(driver) {
+  const current = (await driver.currentLabel()).trim();
+  if (isQwenMaxFlagshipLabel(current) && qwenModelVersion(current) >= 4) {
+    return { switched: false, label: current };
+  }
+  await driver.openMenu();
+  try {
+    let entries = await driver.options();
+    let targetIndex = chooseNewestQwenFlagshipModel(entries.map((entry) => entry.label));
+    const currentIsLower = !isQwenMaxFlagshipLabel(current) || targetIndex !== void 0 && qwenModelVersion(entries[targetIndex]?.label ?? "") > qwenModelVersion(current);
+    if ((targetIndex === void 0 || !isQwenMaxFlagshipLabel(entries[targetIndex]?.label ?? "")) && driver.expandMoreModels) {
+      const expanded = await driver.expandMoreModels().catch(() => false);
+      if (expanded) {
+        entries = await driver.options();
+        targetIndex = chooseNewestQwenFlagshipModel(entries.map((entry) => entry.label));
+      }
+    }
+    if (targetIndex === void 0) {
+      if (current) return { switched: false, label: current };
+      throw new Error("Không tìm thấy danh sách chọn model của Qwen AI.");
+    }
+    const chosen = entries[targetIndex];
+    if (chosen.disabled) {
+      throw new Error(\`Model \${chosen.label} của Qwen AI hiện đang tạm khóa hoặc hết hạn mức.\`);
+    }
+    if (!current || chosen.label.toLowerCase() !== current.toLowerCase() || currentIsLower) {
+      if (chosen.label.toLowerCase() !== current.toLowerCase()) {
+        await chosen.select();
+        return { switched: true, label: chosen.label };
+      }
+    }
+    return { switched: false, label: chosen.label };
+  } finally {
+    await driver.closeMenu();
+  }
+}
+class QwenQuotaExceededError extends Error {
+  constructor(notice, options) {
+    super(notice, options);
+    this.name = "QwenQuotaExceededError";
+    this.notice = notice;
+  }
+  notice;
+}
+class QwenRateLimitError extends Error {
+  constructor(message, retryAfterMs = 15e3, options) {
+    super(message, options);
+    this.name = "QwenRateLimitError";
+    this.retryAfterMs = retryAfterMs;
+  }
+  retryAfterMs;
+}
+const QWEN_DAILY_QUOTA_PATTERNS = [
+  /you['’]?ve\\s+reached\\s+today['’]?s\\s+chat\\s+limit/iu,
+  /reached\\s+today['’]?s\\s+chat\\s+limit/iu,
+  /daily\\s+(?:chat\\s+)?limit\\s+(?:reached|exceeded)/iu,
+  /quota\\s+(?:exceeded|exhausted|used\\s+up)/iu,
+  /đã\\s+(?:hết|đạt)\\s+giới\\s+hạn\\s+(?:trò\\s+chuyện|hôm\\s+nay|hạn\\s+mức)/iu,
+  /今日.*?(?:对话|聊天|次数|额度).*?(?:上限|用完|耗尽)/u
+];
+const QWEN_RPM_LIMIT_PATTERNS = [
+  /chat\\s+limited[:\\s-]*too\\s+many\\s+requests\\s+per\\s+minute/iu,
+  /too\\s+many\\s+requests(?:\\s+per\\s+minute)?/iu,
+  /operation\\s+is\\s+too\\s+frequent/iu,
+  /requests?\\s+(?:are\\s+)?too\\s+frequent/iu,
+  /please\\s+try\\s+again\\s+later/iu,
+  /quá\\s+nhiều\\s+yêu\\s+cầu|thao\\s+tác\\s+quá\\s+nhanh|vui\\s+lòng\\s+thử\\s+lại\\s+sau/iu,
+  /请求过于频繁|操作过于频繁|请稍后再试/u
+];
+function classifyQwenLimitText(text) {
+  const normalized = (text ?? "").replace(/\\s+/gu, " ").trim();
+  if (!normalized) return void 0;
+  if (QWEN_DAILY_QUOTA_PATTERNS.some((pattern) => pattern.test(normalized))) return "daily_quota";
+  if (QWEN_RPM_LIMIT_PATTERNS.some((pattern) => pattern.test(normalized))) return "rpm_limit";
+  return void 0;
+}
+class AiAccountRotatedError extends Error {`
+);
+main = replace(
+  main,
+  'if (current instanceof GeminiQuotaExceededError) return current.notice;',
+  'if (current instanceof GeminiQuotaExceededError || current instanceof QwenQuotaExceededError) return current.notice;'
+);
+main = replace(
+  main,
+  'function normalizeProvider(provider) {\n  if (provider !== "chatgpt" && provider !== "kimi" && provider !== "deepseek" && provider !== "gemini") {',
+  'function normalizeProvider(provider) {\n  if (provider !== "chatgpt" && provider !== "qwen" && provider !== "kimi" && provider !== "deepseek" && provider !== "gemini") {'
+);
+main = replace(
+  main,
+  'function providerDefaultAccountLabel$1(provider) {\n  if (provider === "kimi") return "Kimi AI";\n  if (provider === "deepseek") return "DeepSeek AI";\n  if (provider === "gemini") return "Tài khoản Google";\n  return "ChatGPT";\n}\nfunction providerMessage(provider, message) {\n  if (!message || provider === "chatgpt") return message;\n  const label = provider === "kimi" ? "Kimi AI" : provider === "deepseek" ? "DeepSeek AI" : "Gemini AI";\n  return message.replaceAll("ChatGPT Web", label).replaceAll("ChatGPT", label);\n}\nfunction providerLabel(provider) {\n  if (provider === "kimi") return "Kimi AI";\n  if (provider === "deepseek") return "DeepSeek AI";\n  if (provider === "gemini") return "Gemini AI";\n  return "ChatGPT";\n}',
+  `function providerDefaultAccountLabel$1(provider) {
+  if (provider === "qwen") return "Qwen AI";
+  if (provider === "kimi") return "Kimi AI";
+  if (provider === "deepseek") return "DeepSeek AI";
+  if (provider === "gemini") return "Tài khoản Google";
+  return "ChatGPT";
+}
+function providerMessage(provider, message) {
+  if (!message || provider === "chatgpt") return message;
+  const label = provider === "qwen" ? "Qwen AI" : provider === "kimi" ? "Kimi AI" : provider === "deepseek" ? "DeepSeek AI" : "Gemini AI";
+  return message.replaceAll("ChatGPT Web", label).replaceAll("ChatGPT", label);
+}
+function providerLabel(provider) {
+  if (provider === "qwen") return "Qwen AI";
+  if (provider === "kimi") return "Kimi AI";
+  if (provider === "deepseek") return "DeepSeek AI";
+  if (provider === "gemini") return "Gemini AI";
+  return "ChatGPT";
+}`
+);
+main = replace(
+  main,
+  '    this.adapters = {\n      chatgpt: options.chatgpt,\n      kimi: options.kimi,\n      deepseek: options.deepseek,\n      gemini: options.gemini\n    };\n    for (const provider of ["chatgpt", "kimi", "deepseek", "gemini"]) {\n      this.adapters[provider].onStatus((snapshot2) => {',
+  `    this.adapters = {
+      chatgpt: options.chatgpt,
+      ...options.qwen ? { qwen: options.qwen } : {},
+      kimi: options.kimi,
+      deepseek: options.deepseek,
+      gemini: options.gemini
+    };
+    for (const provider of ["chatgpt", "qwen", "deepseek", "kimi", "gemini"]) {
+      const adapter = this.adapters[provider];
+      if (!adapter) continue;
+      adapter.onStatus((snapshot2) => {`
+);
+main = replace(
+  main,
+  '      this.adapters[provider].setManualLoginClosedHandler(async () => {',
+  '      adapter.setManualLoginClosedHandler(async () => {'
+);
+main = replace(
+  main,
+  'Object.values(this.adapters).map((adapter) => adapter.currentProfileDirectory())',
+  'Object.values(this.adapters).filter(Boolean).map((adapter) => adapter.currentProfileDirectory())'
+);
+main = replace(
+  main,
+  '  async close(options) {\n    await Promise.all([\n      this.adapters.chatgpt.close(options),\n      this.adapters.kimi.close(options),\n      this.adapters.deepseek.close(options),\n      this.adapters.gemini.close(options)\n    ]);\n  }',
+  '  async close(options) {\n    await Promise.all(Object.values(this.adapters).filter(Boolean).map((adapter) => adapter.close(options)));\n  }'
+);
+main = replace(
+  main,
+  '  conversationIdInUrl: false\n});\nclass ChatGptGenerationStopError',
+  `  conversationIdInUrl: false
+});
+const QWEN_SELECTORS = Object.freeze({
+  composer: [
+    'textarea.message-input-textarea[placeholder="Ask Qwen"]',
+    "textarea.message-input-textarea",
+    'textarea[placeholder*="Ask Qwen" i]'
+  ],
+  sendButton: [
+    'div.chat-prompt-send-button > button.send-button[aria-label="Send"]',
+    'button.send-button[aria-label="Send"]',
+    'button[aria-label="Send"]'
+  ],
+  stopButton: [
+    'button.stop-button[aria-label="Stop"]',
+    "button.stop-button",
+    'button[aria-label="Stop"]'
+  ],
+  assistantMessages: [
+    "div.qwen-chat-message-assistant div.response-message-content.t2t.phase-answer",
+    "div.response-message-content.phase-answer div.custom-qwen-markdown > div.qwen-markdown",
+    "div.qwen-chat-message-assistant div.response-message-content.phase-answer",
+    "div.response-message-content.phase-answer"
+  ],
+  assistantTurnContainerFromMessage: [
+    'xpath=ancestor-or-self::*[contains(concat(" ", normalize-space(@class), " "), " qwen-chat-message-assistant ")][1]',
+    'xpath=ancestor-or-self::*[contains(concat(" ", normalize-space(@class), " "), " qwen-chat-message ")][1]'
+  ],
+  assistantTurnCompletionAction: [
+    'div.response-message-footer-actions button[aria-label="Copy"].qwen-chat-package-comp-new-action-control-container-copy',
+    'button[aria-label="Copy"].qwen-chat-package-comp-new-action-control-container-copy',
+    'div.response-message-footer-actions button[aria-label="Copy"]'
+  ],
+  toolConversationUserMessages: [
+    "div.qwen-chat-message.qwen-chat-message-user div.chat-user-message-container p.user-message-content",
+    "div.qwen-chat-message.qwen-chat-message-user p.user-message-content",
+    "div.chat-user-message-container"
+  ],
+  newChat: [
+    'div.new-chat[role="button"][aria-label="New Chat"]',
+    'button[aria-label="New Chat"]',
+    '[role="button"][aria-label="New Chat"]'
+  ],
+  currentConversationMenu: [
+    'header button[aria-label="More"]',
+    'button[aria-label="More"]'
+  ],
+  deleteCurrentConversation: [
+    'div[role="menuitem"].qwen-chat-v2-dropdown-menu-item-danger',
+    '[role="menuitem"]:has-text("Delete")'
+  ],
+  confirmDeleteConversation: [
+    "div.chat-item-delete-confirm button.qwen-chat-v2-btn-danger",
+    '[role="dialog"] button:has-text("Delete")'
+  ],
+  retryButton: [
+    'div.response-message-footer-actions button[aria-label="Regenerate"]',
+    'button[aria-label="Regenerate"]'
+  ],
+  loginLink: [
+    'a[href*="/auth"]',
+    'button:has-text("Sign in")',
+    'button:has-text("Log in")',
+    'button:has-text("Đăng nhập")'
+  ],
+  signedInMarkers: [
+    ".user-menu-container > button.user-menu-btn",
+    'img.user-img[alt="User profile"]',
+    "div.user-menu-btn-text",
+    "span.member-tier-badge"
+  ],
+  modelPicker: {
+    trigger: [
+      'div.wms-trigger[role="button"][aria-label="Select Model"]',
+      'div.wms-trigger[aria-label="Select Model"]'
+    ],
+    currentLabel: [
+      'div.wms-trigger[role="button"][aria-label="Select Model"] .wms-trigger__text',
+      "div.wms-trigger .wms-trigger__text"
+    ],
+    options: [
+      'div.wms-list[role="listbox"][aria-label="Models"] div.wms-list__item[role="option"]',
+      'div.wms-list[role="listbox"] div.wms-list__item[role="option"]'
+    ]
+  },
+  conversationIdInUrl: true
+});
+class ChatGptGenerationStopError`
+);
+main = replace(
+  main,
+  'const CHATGPT_INITIAL_RESPONSE_TIMEOUT_MS = 18e4;\nconst CHATGPT_RESPONSE_IDLE_TIMEOUT_MS = 9e4;',
+  'const CHATGPT_INITIAL_RESPONSE_TIMEOUT_MS = 18e4;\nconst CHATGPT_RESPONSE_IDLE_TIMEOUT_MS = 9e4;\nconst QWEN_INITIAL_RESPONSE_TIMEOUT_MS = 18e4;\nconst QWEN_RESPONSE_IDLE_TIMEOUT_MS = 12e4;'
+);
+main = replace(
+  main,
+  'function maximumResponseTimeoutMs(provider) {\n  if (provider === "deepseek") return 30 * 6e4;\n  if (provider === "gemini") return 25 * 6e4;\n  if (provider === "kimi") return 20 * 6e4;\n  return 10 * 6e4;\n}\nfunction providerStateFile(provider) {\n  if (provider === "kimi") return "kimi-tool-conversation.json";\n  if (provider === "deepseek") return "deepseek-tool-conversation.json";\n  if (provider === "gemini") return "gemini-tool-conversation.json";\n  return "chatgpt-tool-conversation.json";\n}\nfunction providerDefaultAccountLabel(provider) {\n  if (provider === "kimi") return "Kimi AI";\n  if (provider === "deepseek") return "DeepSeek AI";\n  if (provider === "gemini") return "Tài khoản Google";\n  return "ChatGPT";\n}\nfunction providerStatusMessage(provider, message) {\n  if (provider === "chatgpt") return message;\n  const label = provider === "kimi" ? "Kimi AI" : provider === "deepseek" ? "DeepSeek AI" : "Gemini AI";\n  return message.replaceAll("ChatGPT Web", label).replaceAll("ChatGPT", label);\n}',
+  `function maximumResponseTimeoutMs(provider) {
+  if (provider === "deepseek") return 30 * 6e4;
+  if (provider === "gemini") return 25 * 6e4;
+  if (provider === "kimi") return 20 * 6e4;
+  if (provider === "qwen") return 15 * 6e4;
+  return 10 * 6e4;
+}
+function providerStateFile(provider) {
+  if (provider === "qwen") return "qwen-tool-conversation.json";
+  if (provider === "kimi") return "kimi-tool-conversation.json";
+  if (provider === "deepseek") return "deepseek-tool-conversation.json";
+  if (provider === "gemini") return "gemini-tool-conversation.json";
+  return "chatgpt-tool-conversation.json";
+}
+function providerDefaultAccountLabel(provider) {
+  if (provider === "qwen") return "Qwen AI";
+  if (provider === "kimi") return "Kimi AI";
+  if (provider === "deepseek") return "DeepSeek AI";
+  if (provider === "gemini") return "Tài khoản Google";
+  return "ChatGPT";
+}
+function providerStatusMessage(provider, message) {
+  if (provider === "chatgpt") return message;
+  const label = provider === "qwen" ? "Qwen AI" : provider === "kimi" ? "Kimi AI" : provider === "deepseek" ? "DeepSeek AI" : "Gemini AI";
+  return message.replaceAll("ChatGPT Web", label).replaceAll("ChatGPT", label);
+}`
+);
+main = replace(
+  main,
+  '    this.provider = options.provider === "kimi" || options.provider === "deepseek" || options.provider === "gemini" ? options.provider : "chatgpt";\n    this.selectors = this.provider === "kimi" ? KIMI_SELECTORS : this.provider === "deepseek" ? DEEPSEEK_SELECTORS : this.provider === "gemini" ? GEMINI_SELECTORS : CHATGPT_SELECTORS;',
+  '    this.provider = options.provider === "qwen" || options.provider === "kimi" || options.provider === "deepseek" || options.provider === "gemini" ? options.provider : "chatgpt";\n    this.selectors = this.provider === "qwen" ? QWEN_SELECTORS : this.provider === "kimi" ? KIMI_SELECTORS : this.provider === "deepseek" ? DEEPSEEK_SELECTORS : this.provider === "gemini" ? GEMINI_SELECTORS : CHATGPT_SELECTORS;'
+);
+main = replace(
+  main,
+  '  async readAccountIdentityFromPage(page) {\n    if (this.provider === "chatgpt") return this.readChatGptAccountIdentity(page);',
+  `  async readAccountIdentityFromPage(page) {
+    if (this.provider === "chatgpt") return this.readChatGptAccountIdentity(page);
+    if (this.provider === "qwen") return this.readQwenAccountIdentity(page);`
+);
+main = replace(
+  main,
+  '  async readKimiAccountIdentity(page) {',
+  `  async readQwenAccountIdentity(page) {
+    const apiIdentity = await page.evaluate(async () => {
+      try {
+        const [authRes, creditRes] = await Promise.all([
+          fetch("https://auth.qwen.ai/api/v2/auths/", { credentials: "include" }).catch(() => null),
+          fetch("/api/v2/credits/pricing", { credentials: "include" }).catch(() => null)
+        ]);
+        const authJson = authRes && authRes.ok ? await authRes.json().catch(() => null) : null;
+        const creditJson = creditRes && creditRes.ok ? await creditRes.json().catch(() => null) : null;
+        const user = authJson?.data;
+        const creditUser = creditJson?.data?.user;
+        const name = typeof user?.name === "string" ? user.name.trim() : "";
+        const email = typeof user?.email === "string" ? user.email.trim() : "";
+        const rawPlan = typeof creditUser?.member_type === "string" ? creditUser.member_type.trim() : "";
+        const plan = rawPlan ? rawPlan[0].toUpperCase() + rawPlan.slice(1).toLowerCase() : void 0;
+        if (name || email) {
+          return {
+            label: name || email,
+            ...email ? { email } : {},
+            ...plan ? { plan } : {}
+          };
+        }
+      } catch {
+      }
+      return void 0;
+    }).catch(() => void 0);
+    if (apiIdentity) return apiIdentity;
+    const readDomIdentity = async () => page.evaluate(() => {
+      const nameNode = document.querySelector(".user-menu-container .user-menu-btn-text");
+      const tierNode = document.querySelector(".user-menu-container span.member-tier-badge");
+      const emailNode = document.querySelector("div.user-menu-dropdown span.setting-panel-email");
+      const rawName = (nameNode?.innerText ?? nameNode?.textContent ?? "").replace(/\\s+/gu, " ").trim();
+      const rawTier = (tierNode?.innerText ?? tierNode?.textContent ?? "").replace(/\\s+/gu, " ").trim();
+      const rawEmail = (emailNode?.innerText ?? emailNode?.textContent ?? "").replace(/\\s+/gu, " ").trim();
+      const email = /[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+/u.exec(rawEmail)?.[0];
+      const nameOnly = rawTier && rawName.endsWith(rawTier) ? rawName.slice(0, -rawTier.length).trim() : rawName;
+      if (!nameOnly && !email) return void 0;
+      return {
+        label: nameOnly || email || "Qwen AI",
+        ...email ? { email } : {},
+        ...rawTier ? { plan: rawTier } : {}
+      };
+    }).catch(() => void 0);
+    const domDirect = await readDomIdentity();
+    if (domDirect?.email) return domDirect;
+    const profileBtn = await firstVisible(page, [
+      ".user-menu-container > button.user-menu-btn",
+      "div.user-menu-btn-text"
+    ]);
+    if (profileBtn) {
+      await profileBtn.click({ timeout: 3e3 }).catch(() => void 0);
+      await delay(350);
+      const fromMenu = await readDomIdentity();
+      await page.keyboard.press("Escape").catch(() => void 0);
+      if (fromMenu) return fromMenu;
+    }
+    return domDirect;
+  }
+  async readKimiAccountIdentity(page) {`
+);
+main = replace(
+  main,
+  '      if (await firstVisible(page, this.selectors.composer)) {\n        if (this.provider === "kimi") {',
+  `      if (await firstVisible(page, this.selectors.composer)) {
+        if (this.provider === "qwen") {
+          const hasSignedInProfile = Boolean(await firstVisible(page, this.selectors.signedInMarkers ?? []));
+          if (!hasSignedInProfile) {
+            if (Date.now() < deadline) {
+              await delay(300);
+              continue;
+            }
+            this.setStatus("login-required", "Hãy đăng nhập Qwen AI trong cửa sổ trình duyệt vừa mở.");
+            return this.status();
+          }
+        }
+        if (this.provider === "kimi") {`
+);
+main = replace(
+  main,
+  '    await this.ensurePreferredModel(page);\n    const activeConversation = await this.prepareToolConversationForSend(page);\n    if (this.provider === "kimi") await this.ensureKimiStandardThinkingEffort(page);\n    if (this.provider === "chatgpt" && options.reasoning !== void 0) {\n      await this.setReasoning(options.reasoning).catch(() => false);\n    }',
+  `    if (this.provider !== "qwen") {
+      await this.ensurePreferredModel(page);
+    }
+    const activeConversation = await this.prepareToolConversationForSend(page);
+    if (this.provider === "qwen") {
+      await this.ensurePreferredModel(page);
+      await this.setReasoning(options.reasoning ?? false).catch(() => false);
+    }
+    if (this.provider === "kimi") await this.ensureKimiStandardThinkingEffort(page);
+    if (this.provider === "chatgpt" && options.reasoning !== void 0) {
+      await this.setReasoning(options.reasoning).catch(() => false);
+    }`
+);
+main = replace(
+  main,
+  'const expectedHosts = this.provider === "kimi" ? ["kimi.com", "kimi.ai"] : this.provider === "gemini" ? ["gemini.google.com"] : ["deepseek.com"];',
+  'const expectedHosts = this.provider === "qwen" ? ["qwen.ai", "qwen.com"] : this.provider === "kimi" ? ["kimi.com", "kimi.ai"] : this.provider === "gemini" ? ["gemini.google.com"] : ["deepseek.com"];'
+);
+main = replace(
+  main,
+  '          fastInserted = await composer.evaluate((el, text) => {\n            el.focus();',
+  '          fastInserted = await composer.evaluate((el, text) => {\n            if (!el.isContentEditable) return false;\n            el.focus();'
+);
+main = replace(
+  main,
+  '      if (messageSubmitted && this.provider === "chatgpt") {\n        await delay(300, options.signal);\n        const composerText = (await composer.innerText().catch(() => "")).trim();',
+  '      if (messageSubmitted && (this.provider === "chatgpt" || this.provider === "qwen")) {\n        await delay(300, options.signal);\n        const composerText = (this.provider === "qwen" ? await composer.inputValue?.().catch(() => "") ?? "" : await composer.innerText().catch(() => "") ?? "").trim();'
+);
+main = replace(
+  main,
+  'let deadline = this.provider === "deepseek" ? Math.min(hardDeadline, startedAt + DEEPSEEK_INITIAL_RESPONSE_TIMEOUT_MS) : this.provider === "chatgpt" ? Math.min(hardDeadline, startedAt + Math.min(timeoutMs, CHATGPT_INITIAL_RESPONSE_TIMEOUT_MS)) : hardDeadline;',
+  'let deadline = this.provider === "deepseek" ? Math.min(hardDeadline, startedAt + DEEPSEEK_INITIAL_RESPONSE_TIMEOUT_MS) : this.provider === "chatgpt" ? Math.min(hardDeadline, startedAt + Math.min(timeoutMs, CHATGPT_INITIAL_RESPONSE_TIMEOUT_MS)) : this.provider === "qwen" ? Math.min(hardDeadline, startedAt + Math.min(timeoutMs, QWEN_INITIAL_RESPONSE_TIMEOUT_MS)) : hardDeadline;'
+);
+main = replace(
+  main,
+  '        const stopButtonVisible = Boolean(await firstVisible(responsePage, this.selectors.stopButton));\n        const stillStreaming = await this.responseStillStreaming(responsePage);\n        const isActivelyGenerating = stopButtonVisible || stillStreaming;\n        if (this.provider === "chatgpt") {',
+  `        const stopButtonVisible = Boolean(await firstVisible(responsePage, this.selectors.stopButton));
+        const qwenThinkingActive = this.provider === "qwen" && Boolean(await firstVisible(responsePage, ["div.qwen-chat-status-card-title-animate", ".qwen-chat-status-card-title"]));
+        const stillStreaming = await this.responseStillStreaming(responsePage) || qwenThinkingActive;
+        const isActivelyGenerating = stopButtonVisible || stillStreaming;
+        if (this.provider === "qwen" && !previousText) {
+          if (!stopButtonVisible && !qwenThinkingActive && failedProviderResponses.some((entry) => entry.startsWith("429"))) {
+            throw new QwenRateLimitError(
+              "Qwen AI báo giới hạn tần suất (HTTP 429 / quá nhiều yêu cầu mỗi phút). Tool sẽ chờ hạ nhiệt rồi thử lại.",
+              15e3
+            );
+          }
+          const qwenNotice = await responsePage.evaluate(() => {
+            const candidates = document.querySelectorAll(
+              '[role="alert"], .ant-message-notice, div[class*="toast"], div[class*="banner"], .qwen-chat-message-assistant'
+            );
+            const collected = [];
+            for (const el of candidates) {
+              if (el.closest("nav, aside")) continue;
+              const txt = (el.textContent ?? "").replace(/\\s+/gu, " ").trim();
+              if (txt) collected.push(txt);
+            }
+            return collected.join(" | ").slice(0, 1200);
+          }).catch(() => "");
+          if (qwenNotice) {
+            const limitKind = classifyQwenLimitText(qwenNotice);
+            if (limitKind === "daily_quota") {
+              throw new QwenQuotaExceededError(
+                "Qwen AI đã hết hạn mức sử dụng hiện tại hôm nay. Hãy đổi tài khoản hoặc AI khác."
+              );
+            }
+            if (limitKind === "rpm_limit" && !isActivelyGenerating) {
+              throw new QwenRateLimitError(
+                \`Qwen AI tạm giới hạn tốc độ gửi (\${qwenNotice.slice(0, 120)}). Tool sẽ chờ hạ nhiệt rồi thử lại.\`,
+                15e3
+              );
+            }
+            if (!isActivelyGenerating && /the current content is empty,\\s*please regenerate/iu.test(qwenNotice)) {
+              throw new Error("Qwen AI trả về nội dung trống (yêu cầu tạo lại).");
+            }
+          }
+        }
+        if (this.provider === "chatgpt") {`
+);
+main = replace(
+  main,
+  '          if (this.provider === "deepseek" && text && text !== previousText) {\n            deadline = Math.min(hardDeadline, Date.now() + DEEPSEEK_RESPONSE_IDLE_TIMEOUT_MS);\n          }',
+  '          if (this.provider === "qwen" && (qwenThinkingActive || text && text !== previousText || isActivelyGenerating)) {\n            deadline = Math.min(hardDeadline, Date.now() + QWEN_RESPONSE_IDLE_TIMEOUT_MS);\n          }\n          if (this.provider === "deepseek" && text && text !== previousText) {\n            deadline = Math.min(hardDeadline, Date.now() + DEEPSEEK_RESPONSE_IDLE_TIMEOUT_MS);\n          }'
+);
+main = replace(
+  main,
+  '    const providerDiagnostic = this.provider === "kimi" || this.provider === "deepseek" || this.provider === "gemini" ? await this.kimiResponseDomDiagnostic(page) : "";\n    const failedNetwork = [...new Set(failedProviderResponses)].slice(0, 8).join(", ");\n    const providerLabel2 = this.provider === "kimi" ? "Kimi AI" : this.provider === "deepseek" ? "DeepSeek AI" : this.provider === "gemini" ? "Gemini AI" : "ChatGPT";\n    const diagnosticLabel = this.provider === "kimi" ? "Kimi" : this.provider === "gemini" ? "Gemini" : "DeepSeek";',
+  '    const providerDiagnostic = this.provider === "kimi" || this.provider === "deepseek" || this.provider === "gemini" || this.provider === "qwen" ? await this.kimiResponseDomDiagnostic(page) : "";\n    const failedNetwork = [...new Set(failedProviderResponses)].slice(0, 8).join(", ");\n    const providerLabel2 = this.provider === "qwen" ? "Qwen AI" : this.provider === "kimi" ? "Kimi AI" : this.provider === "deepseek" ? "DeepSeek AI" : this.provider === "gemini" ? "Gemini AI" : "ChatGPT";\n    const diagnosticLabel = this.provider === "qwen" ? "Qwen" : this.provider === "kimi" ? "Kimi" : this.provider === "gemini" ? "Gemini" : "DeepSeek";'
+);
+main = replace(
+  main,
+  '  async ensurePreferredModel(page) {\n    const picker = this.selectors.modelPicker;',
+  `  async ensureQwenModelAndToolsDisabled(page) {
+    const picker = this.selectors.modelPicker;
+    if (!picker) return;
+    const closeMenu = async () => {
+      await page.keyboard.press("Escape").catch(() => void 0);
+    };
+    const qwenDriver = {
+      currentLabel: async () => {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          const text = await this.readModelLabel(page, picker);
+          if (text) return text;
+          await delay(300);
+        }
+        return "";
+      },
+      openMenu: async () => {
+        const trigger = await firstVisible(page, picker.trigger);
+        if (!trigger) return;
+        await trigger.click({ timeout: 8e3 });
+        await delay(250);
+      },
+      options: async () => {
+        const nodes = page.locator(picker.options[0]);
+        const count = await nodes.count().catch(() => 0);
+        const entries = [];
+        for (let index = 0; index < count; index += 1) {
+          const locator = nodes.nth(index);
+          if (!await locator.isVisible().catch(() => false)) continue;
+          const nameNode = locator.locator(".wms-list__name-text").first();
+          const label = (await nameNode.innerText().catch(() => "") || await locator.innerText().catch(() => "")).trim().replace(/\\s+/gu, " ");
+          const disabled = await locator.getAttribute("aria-disabled").catch(() => null) === "true";
+          if (label) {
+            entries.push({
+              label,
+              disabled,
+              select: async () => {
+                await locator.click({ timeout: 8e3 });
+                await delay(350);
+              }
+            });
+          }
+        }
+        return entries;
+      },
+      expandMoreModels: async () => {
+        const moreEntry = await firstVisible(page, ["div.wms-more-entry"]);
+        if (!moreEntry) return false;
+        await moreEntry.click({ timeout: 5e3 }).catch(() => void 0);
+        await delay(250);
+        return true;
+      },
+      closeMenu
+    };
+    try {
+      await ensureNewestQwenFlagshipModel(qwenDriver);
+    } finally {
+      await closeMenu();
+    }
+    try {
+      const selectModeBtn = typeof page.getByRole === "function" ? page.getByRole("button", { name: "Select Mode", exact: true }).first() : void 0;
+      const modeButton = selectModeBtn && await selectModeBtn.isVisible().catch(() => false) ? selectModeBtn : await firstVisible(page, [
+        '[aria-label="Select Mode"]',
+        'button[aria-label="Select Mode"]',
+        'div[role="button"][aria-label="Select Mode"]',
+        'main button:has-text("Select Mode")',
+        'main [role="button"]:has-text("Select Mode")'
+      ]);
+      if (modeButton) {
+        await modeButton.click({ timeout: 5e3 });
+        await delay(250);
+        const toolsSwitch = await firstVisible(page, [
+          '.mode-select-dropdown-menu [role="switch"]',
+          'div[role="menu"] [role="switch"]',
+          '[role="switch"]'
+        ]);
+        if (toolsSwitch) {
+          const checked = await toolsSwitch.getAttribute("aria-checked").catch(() => null);
+          if (checked === "true") {
+            await toolsSwitch.click({ timeout: 3e3 });
+            await delay(200);
+          }
+        }
+        await page.keyboard.press("Escape").catch(() => void 0);
+        await delay(150);
+      }
+    } catch {
+      await page.keyboard.press("Escape").catch(() => void 0);
+    }
+  }
+  async setQwenReasoningMode(page, enabled) {
+    const targetMode = enabled ? "Thinking" : "Fast";
+    const labelLocator = await firstVisible(page, [
+      ".qwen-thinking-selector .qwen-chat-v2-dropdown-menu-select-label",
+      ".qwen-thinking-selector .qwen-chat-v2-dropdown-menu-select"
+    ]);
+    if (!labelLocator) return false;
+    const currentText = (await labelLocator.innerText().catch(() => "")).trim();
+    if (new RegExp("^" + targetMode + "$", "iu").test(currentText)) return true;
+    await labelLocator.click({ timeout: 5e3 }).catch(() => void 0);
+    await delay(250);
+    const items = page.locator('div.qwen-chat-v2-dropdown-menu-popup[role="menu"] div[role="menuitem"].qwen-chat-v2-dropdown-menu-item');
+    const count = await items.count().catch(() => 0);
+    let clicked = false;
+    for (let index = 0; index < count; index += 1) {
+      const item = items.nth(index);
+      const itemLabel = await item.locator("span.qwen-chat-v2-dropdown-menu-item-label").innerText().catch(() => "") || await item.innerText().catch(() => "");
+      if (new RegExp(\`\\\\b\${targetMode}\\\\b\`, "iu").test(itemLabel.trim())) {
+        await item.click({ timeout: 5e3 }).catch(() => void 0);
+        await delay(250);
+        clicked = true;
+        break;
+      }
+    }
+    await page.keyboard.press("Escape").catch(() => void 0);
+    if (!clicked) return false;
+    const afterText = (await labelLocator.innerText().catch(() => "")).trim();
+    return new RegExp(targetMode, "iu").test(afterText);
+  }
+  async ensurePreferredModel(page) {
+    if (this.provider === "qwen") {
+      await this.ensureQwenModelAndToolsDisabled(page);
+      return;
+    }
+    const picker = this.selectors.modelPicker;`
+);
+main = replace(
+  main,
+  '  async setReasoning(enabled) {\n    if (this.provider !== "chatgpt") return false;',
+  `  async setReasoning(enabled) {
+    if (this.provider === "qwen") {
+      const page2 = this.page;
+      if (!page2 || page2.isClosed()) return false;
+      return this.setQwenReasoningMode(page2, enabled);
+    }
+    if (this.provider !== "chatgpt") return false;`
+);
+main = replace(
+  main,
+  'const ALL_AI_PROVIDERS$1 = ["chatgpt", "kimi", "deepseek", "gemini"];',
+  'const ALL_AI_PROVIDERS$1 = ["chatgpt", "qwen", "deepseek", "kimi", "gemini"];'
+);
+main = replace(
+  main,
+  'const allowedAiProviders = Array.isArray(rawAllowedAiProviders) ? ALL_AI_PROVIDERS$1.filter((provider) => rawAllowedAiProviders.includes(provider)) : [...ALL_AI_PROVIDERS$1];',
+  'const allowedAiProviders = Array.isArray(rawAllowedAiProviders) ? ALL_AI_PROVIDERS$1.filter((provider) => rawAllowedAiProviders.includes(provider)) : [aiProvider];'
+);
+main = replace(
+  main,
+  `                aiProvider: job.aiProvider === 'kimi' || job.aiProvider === 'deepseek' || job.aiProvider === 'gemini'`,
+  `                aiProvider: job.aiProvider === 'qwen' || job.aiProvider === 'kimi' || job.aiProvider === 'deepseek' || job.aiProvider === 'gemini'`
+);
+main = replace(
+  main,
+  '  async getAiProvider() {\n    const provider = (await this.settingsStore.read(EMPTY_SETTINGS)).aiProvider;\n    return provider === "kimi" || provider === "deepseek" || provider === "gemini" ? provider : "chatgpt";\n  }\n  async setAiProvider(provider) {\n    if (provider !== "chatgpt" && provider !== "kimi" && provider !== "deepseek" && provider !== "gemini") {',
+  '  async getAiProvider() {\n    const provider = (await this.settingsStore.read(EMPTY_SETTINGS)).aiProvider;\n    return provider === "qwen" || provider === "kimi" || provider === "deepseek" || provider === "gemini" ? provider : "chatgpt";\n  }\n  async setAiProvider(provider) {\n    if (provider !== "chatgpt" && provider !== "qwen" && provider !== "kimi" && provider !== "deepseek" && provider !== "gemini") {'
+);
+main = replace(
+  main,
+  'const KIMI_RESPONSE_TIMEOUT_MS = 15 * 6e4;',
+  'const KIMI_RESPONSE_TIMEOUT_MS = 15 * 6e4;\nconst QWEN_RESPONSE_TIMEOUT_MS = 12 * 6e4;'
+);
+main = replace(
+  main,
+  'function normalizeAiProvider(provider) {\n  return provider === "kimi" || provider === "deepseek" || provider === "gemini" ? provider : "chatgpt";\n}\nconst ALL_AI_PROVIDERS = ["chatgpt", "kimi", "deepseek", "gemini"];\nfunction normalizeAllowedAiProviders(value, preferred) {\n  const requested = Array.isArray(value) ? value.filter((provider) => ALL_AI_PROVIDERS.includes(provider)) : ALL_AI_PROVIDERS;\n  const unique = ALL_AI_PROVIDERS.filter((provider) => requested.includes(provider));\n  return unique.length ? unique : preferred ? [preferred] : [...ALL_AI_PROVIDERS];\n}\nfunction aiProviderLabel(provider) {\n  if (provider === "kimi") return "Kimi AI";\n  if (provider === "deepseek") return "DeepSeek AI";\n  if (provider === "gemini") return "Gemini AI";\n  return "ChatGPT";\n}\nconst PRIMARY_FAILOVER_MODES = {\n  chatgpt: "primary-chatgpt",\n  kimi: "kimi-primary",\n  deepseek: "deepseek-primary",\n  gemini: "gemini-primary"\n};',
+  `function normalizeAiProvider(provider) {
+  return provider === "qwen" || provider === "kimi" || provider === "deepseek" || provider === "gemini" ? provider : "chatgpt";
+}
+const ALL_AI_PROVIDERS = ["chatgpt", "qwen", "deepseek", "kimi", "gemini"];
+function normalizeAllowedAiProviders(value, preferred) {
+  const requested = Array.isArray(value) ? value.filter((provider) => ALL_AI_PROVIDERS.includes(provider)) : ALL_AI_PROVIDERS;
+  const unique = ALL_AI_PROVIDERS.filter((provider) => requested.includes(provider));
+  return unique.length ? unique : preferred ? [preferred] : [...ALL_AI_PROVIDERS];
+}
+function aiProviderLabel(provider) {
+  if (provider === "qwen") return "Qwen AI";
+  if (provider === "kimi") return "Kimi AI";
+  if (provider === "deepseek") return "DeepSeek AI";
+  if (provider === "gemini") return "Gemini AI";
+  return "ChatGPT";
+}
+const PRIMARY_FAILOVER_MODES = {
+  chatgpt: "primary-chatgpt",
+  qwen: "qwen-primary",
+  kimi: "kimi-primary",
+  deepseek: "deepseek-primary",
+  gemini: "gemini-primary"
+};`
+);
+main = replace(
+  main,
+  '  const validModes = [\n    "primary-chatgpt",\n    "kimi-rescue",',
+  '  const validModes = [\n    "primary-chatgpt",\n    "qwen-primary",\n    "kimi-rescue",'
+);
+main = replace(
+  main,
+  'function providerUsageExhaustedNotice(provider, error) {\n  for (const item of errorChain(error)) {\n    if (item instanceof GeminiQuotaExceededError) return item.notice;\n  }\n  if (provider === "kimi" && errorMessage(error).toLocaleLowerCase("vi-VN").includes("kimi ai đã hết hạn mức sử dụng hiện tại")) {\n    return "Kimi AI đã hết hạn mức sử dụng hiện tại. Hãy thử lại sau khi Kimi cho phép.";\n  }\n  return void 0;\n}',
+  `function providerUsageExhaustedNotice(provider, error) {
+  for (const item of errorChain(error)) {
+    if (item instanceof GeminiQuotaExceededError || item instanceof QwenQuotaExceededError) return item.notice;
+  }
+  if (provider === "kimi" && errorMessage(error).toLocaleLowerCase("vi-VN").includes("kimi ai đã hết hạn mức sử dụng hiện tại")) {
+    return "Kimi AI đã hết hạn mức sử dụng hiện tại. Hãy thử lại sau khi Kimi cho phép.";
+  }
+  if (provider === "qwen" && errorMessage(error).toLocaleLowerCase("vi-VN").includes("qwen ai đã hết hạn mức sử dụng hiện tại")) {
+    return errorMessage(error);
+  }
+  return void 0;
+}
+function rateLimitBackoffMsForError(error, attempts) {
+  for (const item of errorChain(error)) {
+    if (item instanceof QwenRateLimitError) {
+      return Math.min(3e4, Math.max(item.retryAfterMs, 1e4 * Math.max(1, attempts)));
+    }
+  }
+  const msg = errorMessage(error);
+  if (/(?:HTTP\\s*429|tạm giới hạn tần suất|tạm giới hạn tốc độ|too many requests|too frequent)/iu.test(msg)) {
+    return Math.min(3e4, 1e4 * Math.max(1, attempts));
+  }
+  return void 0;
+}`
+);
+main = replace(
+  main,
+  'function responseTimeoutForProvider(job) {\n  if (job.aiProvider === "kimi") {\n    return Math.max(job.settings.responseTimeoutMs, KIMI_RESPONSE_TIMEOUT_MS);\n  }',
+  'function responseTimeoutForProvider(job) {\n  if (job.aiProvider === "qwen") {\n    return Math.max(job.settings.responseTimeoutMs, QWEN_RESPONSE_TIMEOUT_MS);\n  }\n  if (job.aiProvider === "kimi") {\n    return Math.max(job.settings.responseTimeoutMs, KIMI_RESPONSE_TIMEOUT_MS);\n  }'
+);
+main = replace(
+  main,
+  '      let accountRotatedTo;\n      try {',
+  '      let accountRotatedTo;\n      let lastAttemptError;\n      try {'
+);
+main = replace(
+  main,
+  '      } catch (error) {\n        if (this.shouldStop(job, signal) || isAbortError(error)) return false;\n        adapterErrorOccurred = true;',
+  '      } catch (error) {\n        if (this.shouldStop(job, signal) || isAbortError(error)) return false;\n        lastAttemptError = error;\n        adapterErrorOccurred = true;'
+);
+main = replace(
+  main,
+  '      if (job.executionMode !== "api" && (adapterErrorOccurred || pageRecoveryRequested)) {',
+  '      const rateLimitCooldownMs = rateLimitBackoffMsForError(lastAttemptError, segment.attempts);\n      if (!rateLimitCooldownMs && job.executionMode !== "api" && (adapterErrorOccurred || pageRecoveryRequested)) {'
+);
+main = replace(
+  main,
+  '      this.logActivity(job, `Chờ ngắn trước khi thử lại đoạn ${segment.index + 1}.`, "warning", segment);\n      await this.checkpoint(job);\n      if (this.shouldStop(job, signal)) return false;\n      this.emit(job.id, "segment-retry", {\n        segment: publicSegment(segment),\n        nextAttempt: segment.attempts + 1,\n        maximumAttempts\n      });\n      await this.waitBeforeRetry(segment.attempts, signal);',
+  '      this.logActivity(job, rateLimitCooldownMs ? `Chờ ${Math.round(rateLimitCooldownMs / 1e3)}s hạ nhiệt theo chu kỳ chống giới hạn RPM trước khi thử lại đoạn ${segment.index + 1}.` : `Chờ ngắn trước khi thử lại đoạn ${segment.index + 1}.`, "warning", segment);\n      await this.checkpoint(job);\n      if (this.shouldStop(job, signal)) return false;\n      this.emit(job.id, "segment-retry", {\n        segment: publicSegment(segment),\n        nextAttempt: segment.attempts + 1,\n        maximumAttempts\n      });\n      await this.waitBeforeRetry(segment.attempts, signal, lastAttemptError);'
+);
+main = replace(
+  main,
+  '    const preferredTargets = {\n      chatgpt: ["kimi", "deepseek", "gemini"],\n      kimi: ["chatgpt", "deepseek", "gemini"],\n      deepseek: ["chatgpt", "kimi", "gemini"],\n      gemini: ["chatgpt", "kimi", "deepseek"]\n    };',
+  `    const preferredTargets = {
+      chatgpt: ["qwen", "deepseek", "kimi", "gemini"],
+      qwen: ["deepseek", "kimi", "gemini", "chatgpt"],
+      deepseek: ["kimi", "gemini", "chatgpt", "qwen"],
+      kimi: ["gemini", "chatgpt", "qwen", "deepseek"],
+      gemini: ["chatgpt", "qwen", "deepseek", "kimi"]
+    };`
+);
+main = replace(
+  main,
+  '  async waitBeforeRetry(attempts, signal) {\n    await new Promise((resolve, reject) => {\n      const onAbort = () => {\n        clearTimeout(timeout);\n        reject(signal.reason ?? new DOMException("Đã hủy tác vụ.", "AbortError"));\n      };\n      const timeout = setTimeout(() => {\n        signal.removeEventListener("abort", onAbort);\n        resolve();\n      }, Math.min(3e3, 500 * 2 ** (attempts - 1)));\n      signal.addEventListener("abort", onAbort, { once: true });\n    });\n  }',
+  `  async waitBeforeRetry(attempts, signal, error) {
+    const delayMs = rateLimitBackoffMsForError(error, attempts) ?? Math.min(3e3, 500 * 2 ** (attempts - 1));
+    await new Promise((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timeout);
+        reject(signal.reason ?? new DOMException("Đã hủy tác vụ.", "AbortError"));
+      };
+      const timeout = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, delayMs);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }`
+);
+main = replace(
+  main,
+  '  const kimiAdapter = new ChatGptWebAdapter({\n    provider: "kimi",',
+  `  const qwenAdapter = new ChatGptWebAdapter({
+    provider: "qwen",
+    profileDirectory: path.join(dataDirectory, "qwen-browser-profile"),
+    baseUrl: process.env.QWEN_BASE_URL?.trim() || "https://chat.qwen.ai/",
+    headless: false,
+    executablePath: process.env.QWEN_BROWSER_EXECUTABLE?.trim() || process.env.CHATGPT_BROWSER_EXECUTABLE?.trim() || void 0
+  });
+  const kimiAdapter = new ChatGptWebAdapter({
+    provider: "kimi",`
+);
+main = replace(
+  main,
+  '  chatGpt = new AiProviderManager({\n    initialProvider: await persistence.getAiProvider(),\n    chatgpt: chatGptAdapter,',
+  '  chatGpt = new AiProviderManager({\n    initialProvider: await persistence.getAiProvider(),\n    chatgpt: chatGptAdapter,\n    qwen: qwenAdapter,'
+);
+main = replace(
+  main,
+  '  for (const [provider, label] of [\n    ["chatgpt", "Tài khoản 1"],\n    ["kimi", "Tài khoản 1"],',
+  '  for (const [provider, label] of [\n    ["chatgpt", "Tài khoản 1"],\n    ["qwen", "Tài khoản 1"],\n    ["kimi", "Tài khoản 1"],'
+);
+
+main='const pipelineV3 = (await import("./translation-v3.cjs")).default;\n'+main;try{parse(main);}catch(err){const ls=main.split('\n');const ln=err.loc?.line||1;console.error('MAIN PARSE ERR LINE '+ln+':'+err.loc?.column);console.error(ls.slice(Math.max(0,ln-5),ln+5).map((x,i)=>(Math.max(1,ln-4)+i)+': '+x).join('\n'));throw err;}await fs.writeFile(mainFile,main);
 
 // Patch preload
 const preloadFile = path.join(stage, 'out/preload/index.cjs');
@@ -1511,7 +2312,39 @@ renderer = replace(
               geminiApiModel === "deepseek-chat" ? null :`
 );
 
-parse(renderer);await fs.writeFile(rendererFile,renderer);
+// 15. QWEN AI WEB + 5-PROVIDER ORDER + DEFAULT CHECKBOX (RENDERER)
+renderer = replace(
+  renderer,
+  `const AI_PROVIDER_OPTIONS = [\n  { value: "chatgpt", label: "ChatGPT", short: "ChatGPT" },\n  { value: "kimi", label: "Kimi AI", short: "Kimi" },\n  { value: "deepseek", label: "DeepSeek AI", short: "DeepSeek" },\n  { value: "gemini", label: "Gemini AI", short: "Gemini" }\n];`,
+  `const AI_PROVIDER_OPTIONS = [\n  { value: "chatgpt", label: "ChatGPT", short: "ChatGPT" },\n  { value: "qwen", label: "Qwen AI", short: "Qwen" },\n  { value: "deepseek", label: "DeepSeek AI", short: "DeepSeek" },\n  { value: "kimi", label: "Kimi AI", short: "Kimi" },\n  { value: "gemini", label: "Gemini AI", short: "Gemini" }\n];`
+);
+renderer = replace(
+  renderer,
+  `function aiProviderLabel(provider) {\n  if (provider === "kimi") return "Kimi AI";\n  if (provider === "deepseek") return "DeepSeek AI";\n  if (provider === "gemini") return "Gemini AI";\n  return "ChatGPT";\n}\nconst ALL_AI_PROVIDERS = ["chatgpt", "kimi", "deepseek", "gemini"];`,
+  `function aiProviderLabel(provider) {\n  if (provider === "qwen") return "Qwen AI";\n  if (provider === "kimi") return "Kimi AI";\n  if (provider === "deepseek") return "DeepSeek AI";\n  if (provider === "gemini") return "Gemini AI";\n  return "ChatGPT";\n}\nconst ALL_AI_PROVIDERS = ["chatgpt", "qwen", "deepseek", "kimi", "gemini"];`
+);
+renderer = replace(
+  renderer,
+  'const [allowedAiProviders, setAllowedAiProviders] = reactExports.useState([...ALL_AI_PROVIDERS]);',
+  'const [allowedAiProviders, setAllowedAiProviders] = reactExports.useState(["chatgpt"]);'
+);
+renderer = replace(
+  renderer,
+  '    if (isAiProvider(job.aiProvider)) setAiProvider(job.aiProvider);\n    if (job.allowedAiProviders?.length) setAllowedAiProviders([...job.allowedAiProviders]);',
+  '    if (isAiProvider(job.aiProvider)) setAiProvider(job.aiProvider);\n    if (job.allowedAiProviders?.length) setAllowedAiProviders([...job.allowedAiProviders]);\n    else if (job.status === "paused") setAllowedAiProviders([...ALL_AI_PROVIDERS]);'
+);
+renderer = replace(
+  renderer,
+  'allowedAiProviders: executionMode === "api" ? (geminiApiModel === "deepseek-chat" ? ["deepseek"] : ["gemini"]) : [...allowedAiProviders],',
+  'allowedAiProviders: executionMode === "api" ? (geminiApiModel === "deepseek-chat" ? ["deepseek"] : ["gemini"]) : (allowedAiProviders.includes(aiProvider) ? [...allowedAiProviders] : (setAllowedAiProviders([aiProvider]), [aiProvider])),'
+);
+renderer = replace(
+  renderer,
+  'responseTimeoutMs: aiProvider === "deepseek" ? 12e5 : aiProvider === "kimi" ? 6e5 : aiProvider === "gemini" ? 12e5 : 48e4',
+  'responseTimeoutMs: aiProvider === "deepseek" ? 12e5 : aiProvider === "qwen" ? 72e4 : aiProvider === "kimi" ? 6e5 : aiProvider === "gemini" ? 12e5 : 48e4'
+);
+
+try{parse(renderer);}catch(err){const ls=renderer.split('\n');const ln=err.loc?.line||1;console.error('RENDERER PARSE ERR LINE '+ln+':'+err.loc?.column);console.error(ls.slice(Math.max(0,ln-5),ln+5).map((x,i)=>(Math.max(1,ln-4)+i)+': '+x).join('\n'));throw err;}await fs.writeFile(rendererFile,renderer);
 const cssKey=list.find(n=>/out[\\/]renderer[\\/]assets[\\/].*\.css$/u.test(n)).replace(/^[\\/]/u,''),cssFile=path.join(stage,cssKey);let css=await fs.readFile(cssFile,'utf8');
 css=replace(css,'.chapter-numbering-control__field input {\n  width: 78px;','.chapter-numbering-control__field input {\n  width: 100px;');
 await fs.writeFile(cssFile,css);

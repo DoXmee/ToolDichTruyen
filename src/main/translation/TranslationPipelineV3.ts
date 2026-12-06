@@ -27,6 +27,7 @@ import {
   groupAdaptiveChapterChunks,
   parseProtocolJson,
   splitChapters,
+  splitLongChapterIntoParts,
   isGenericNameForm,
   type ChapterInput,
   type Registry,
@@ -38,21 +39,46 @@ import {
 } from '../../core/promptCompilerV2.js';
 import { getProviderLimits } from '../../core/aiProviderLimits.js';
 import { removeGarbageSnippets, stripCrawlerNoise, type GarbageSnippet } from '../../core/crawlerSanitizer.js';
-import { unlockNamesInTranslation, enforceLockedEntities } from '../../core/nameLocker.js';
+import {
+  unlockNamesInTranslation,
+  enforceLockedEntities,
+  deriveAutoShortNameAlias,
+  normalizeChineseNameForMatching,
+  normalizeVietnameseCapitalization,
+} from '../../core/nameLocker.js';
 import { sanitizeTranslationResponse } from '../../core/assistantResponse.js';
 import { getGenreProfile } from '../../core/genreProfile.js';
-import { isNonEntityOrCommonWord, scanBookForEntities } from '../../core/storyDigestScanner.js';
-import { transcribeHanViet } from '../../core/storyMemoryExtractor.js';
+import {
+  isNonEntityOrCommonWord,
+  isToolFilterCommonNounOrTitle,
+  isAiChapterScoutRejectedCharacter,
+  scanBookForEntities,
+} from '../../core/storyDigestScanner.js';
+import {
+  transcribeHanViet,
+  buildStorySurnameMap,
+  normalizeEntityVietnameseName,
+} from '../../core/storyMemoryExtractor.js';
 import { tify } from 'chinese-conv';
-import { validateTranslation } from '../../core/translationValidator.js';
+import {
+  validateTranslation,
+  findGenderTitleMismatches,
+  chapterHeaderNumbers,
+} from '../../core/translationValidator.js';
+import {
+  buildMissingChapterHeaderRepairPrompt,
+  inspectMissingLeadingHeader,
+  parseMissingChapterHeaderRepairResponse,
+} from '../../core/chapterHeaderRepair.js';
 import { normalizeVietnamesePunctuation } from '../../shared/exportIntegrity.js';
 import { parseStoryUrl } from '../storySources/urlRules.js';
-import type { StoryBible } from '../../core/storyBible.js';
+import { isChapterInRange, type EntityAlias, type StoryBible } from '../../core/storyBible.js';
 import {
   isLocalizedHanOnly,
   localizedHanTargets,
   localizedRepairBatchResponseError,
   replaceLocalizedTargets,
+  sentenceContainingOffset,
   type LocalizedHanTarget,
 } from '../../core/localizedHanRepair.js';
 import {
@@ -63,7 +89,7 @@ import {
   SAFETY_TRANSLATION_CONTEXT_PROMPT,
   splitSourceIntoBalancedHalves,
 } from '../../core/safetyRefusal.js';
-import { buildLocalizedHanRepairPrompt } from '../../core/promptBuilder.js';
+import { buildLocalizedHanRepairPrompt, buildLocalizedGenderRepairPrompt } from '../../core/promptBuilder.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -142,6 +168,39 @@ export function readPipelineOptions(payload: Record<string, unknown>): {
   return { batchChaptersCount: count, sourceChapters: chapters };
 }
 
+function buildSurnameRulesText(
+  characters: State['registry']['characters'],
+  sourceText?: string,
+): string {
+  const surnameMap = buildStorySurnameMap(characters);
+  const seenChars = new Set<string>();
+  const pairs: string[] = [];
+  const normSource = sourceText ? normalizeChineseNameForMatching(sourceText) : '';
+  const priorityHighConfusion = ['卢', '周', '曹', '郝', '沈', '于', '郁', '姜', '徐', '朱', '余', '俞', '叶', '贺', '戴', '任'];
+
+  for (const c of characters) {
+    const ch = (c.source || '').trim()[0];
+    if (!ch) continue;
+    const normCh = normalizeChineseNameForMatching(ch);
+    if (seenChars.has(normCh)) continue;
+    const vi = surnameMap.get(ch) || surnameMap.get(normCh);
+    if (!vi) continue;
+    if (normSource && !normSource.includes(normCh) && !priorityHighConfusion.includes(normCh)) continue;
+    seenChars.add(normCh);
+    pairs.push(`${ch}->${vi}`);
+  }
+  for (const ch of priorityHighConfusion) {
+    if (seenChars.has(ch)) continue;
+    const vi = surnameMap.get(ch);
+    if (!vi) continue;
+    if (!normSource || normSource.includes(ch)) {
+      seenChars.add(ch);
+      pairs.push(`${ch}->${vi}`);
+    }
+  }
+  return pairs.slice(0, 24).join(', ');
+}
+
 function memoryProjection(job: Host): void {
   const state = job.pipelineV3 as State;
   job.memory ??= { version: 1, entities: [], relations: [], updatedAt: new Date().toISOString() };
@@ -157,6 +216,8 @@ function memoryProjection(job: Host): void {
         vietnamese: c.vi,
         gender: c.gender,
         role: c.role,
+        ...(c.firstChapter !== undefined ? { firstChapter: c.firstChapter } : {}),
+        ...(c.lastChapter !== undefined ? { lastChapter: c.lastChapter } : {}),
         aliases: c.forms.filter((f) => f.source !== c.source).map((f) => f.source),
         nameForms: c.forms,
         identityKind: c.kind,
@@ -212,10 +273,12 @@ function seedRegistry(memory: Host | undefined): Registry {
     });
   }
 
-  // Also import any location entities previously saved in memory
+  // Also import any location entities previously saved in memory (filtering out bare common facility words)
   for (const e of memory?.entities || []) {
     if (e.category === 'location' && e.chinese && e.vietnamese) {
-      if (!r.locations.some((l) => l.source === e.chinese)) {
+      if (isToolFilterCommonNounOrTitle(e.chinese, e.vietnamese, e.role, e.notes)) continue;
+      const normLoc = normalizeChineseNameForMatching(e.chinese);
+      if (!r.locations.some((l) => normalizeChineseNameForMatching(l.source) === normLoc)) {
         r.locations.push({
           id: e.id || `L${String(r.locations.length + 1).padStart(5, '0')}`,
           source: e.chinese,
@@ -226,6 +289,10 @@ function seedRegistry(memory: Host | undefined): Registry {
     }
   }
 
+  const initialSurnameMap = buildStorySurnameMap(
+    (memory?.entities || []).filter((e: Host) => e.category === 'character'),
+  );
+
   let serial = Math.max(
     0,
     ...(memory?.entities || []).map((e: Host) => (/^C\d+$/u.test(e.id) ? Number(e.id.slice(1)) : 0)),
@@ -233,29 +300,985 @@ function seedRegistry(memory: Host | undefined): Registry {
   for (const e of memory?.entities || []) {
     if (e.category !== 'character' || !e.chinese || !e.vietnamese) continue;
     if (isNonEntityOrCommonWord(e.chinese, e.vietnamese, e.role, e.notes)) continue;
+    if (isAiChapterScoutRejectedCharacter(e.chinese, e.vietnamese, e.role, e.notes)) continue;
     if (/[\u4e00-\u9fa5]/u.test(e.vietnamese)) continue;
+
+    const normalizedName = normalizeEntityVietnameseName(e.chinese, e.vietnamese, {
+      gender: e.gender,
+      surnameMap: initialSurnameMap,
+    });
+    const cleanVi = normalizedName.vietnamese;
     const id = /^C\d+$/u.test(e.id) ? e.id : 'C' + String(++serial).padStart(5, '0');
-    if (r.characters.some((c) => c.id === id || c.source === e.chinese)) continue;
-    const forms =
+    const normIncoming = normalizeChineseNameForMatching(e.chinese);
+    const existing = r.characters.find(
+      (c) =>
+        c.id === id ||
+        c.source === e.chinese ||
+        normalizeChineseNameForMatching(c.source) === normIncoming,
+    );
+    if (existing) {
+      if (existing.gender === 'unknown' && (e.gender === 'male' || e.gender === 'female')) {
+        existing.gender = e.gender;
+      }
+      if (!existing.role && e.role) {
+        existing.role = e.role;
+      }
+      if (!existing.forms.some((f) => normalizeChineseNameForMatching(f.source) === normIncoming)) {
+        existing.forms.push({
+          id: 'F' + String(existing.forms.length + 1).padStart(2, '0'),
+          source: e.chinese,
+          vi: cleanVi,
+          kind: 'name',
+          evidence: [],
+        });
+      }
+      continue;
+    }
+    const rawForms =
       memory?.identitySchemaVersion === 3 && Array.isArray(e.nameForms)
         ? structuredClone(e.nameForms)
-        : [{ id: 'F01', source: e.chinese, vi: e.vietnamese, kind: 'name' }];
+        : [{ id: 'F01', source: e.chinese, vi: cleanVi, kind: 'name' }];
+    const forms = rawForms.map((f: Host) => ({
+      ...f,
+      vi: f.vi
+        ? normalizeEntityVietnameseName(f.source || e.chinese, f.vi, {
+            gender: e.gender,
+            surnameMap: initialSurnameMap,
+          }).vietnamese
+        : cleanVi,
+    }));
     const canonical = forms.find((f: Host) => f.id === 'F01');
     if (canonical) {
       canonical.source = e.chinese;
-      canonical.vi = e.vietnamese;
+      canonical.vi = cleanVi;
     }
     r.characters.push({
       id,
       source: e.chinese,
-      vi: e.vietnamese,
+      vi: cleanVi,
       kind: e.identityKind === 'animal' ? 'animal' : 'person',
       gender: e.gender || 'unknown',
       role: e.role || '',
+      ...(typeof e.firstChapter === 'number' ? { firstChapter: e.firstChapter } : {}),
+      ...(typeof e.lastChapter === 'number' ? { lastChapter: e.lastChapter } : {}),
       forms,
     });
   }
   return r;
+}
+
+function parseSegmentChapterNumber(segmentId: string): number | undefined {
+  const m = /(?:^V3-)?CH(\d+)/u.exec(segmentId);
+  return m ? Number(m[1]) : undefined;
+}
+
+function parseDirectionalAddressFields(r: {
+  relation?: string;
+  suggestion?: string;
+  aToB?: { self?: string; call?: string };
+  bToA?: { self?: string; call?: string };
+}): {
+  aToB: { self: string; call: string };
+  bToA: { self: string; call: string };
+  scene: string;
+} {
+  let aSelf = r.aToB?.self?.trim() || '';
+  let aCall = r.aToB?.call?.trim() || '';
+  const bSelf = r.bToA?.self?.trim() || '';
+  const bCall = r.bToA?.call?.trim() || '';
+  const suggestion = r.suggestion?.trim() || '';
+
+  if (!aSelf && !aCall && suggestion) {
+    const parts = suggestion.split(/\s*[-–—\/]\s*/u).map((s) => s.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      aSelf = parts[0]!;
+      aCall = parts[1]!;
+    } else if (parts.length === 1) {
+      aCall = parts[0]!;
+    }
+  }
+
+  const scene = suggestion || [aSelf && aCall ? `${aSelf} - ${aCall}` : '', bSelf && bCall ? `${bSelf} - ${bCall}` : '']
+    .filter(Boolean)
+    .join(' / ');
+
+  return {
+    aToB: { self: aSelf, call: aCall },
+    bToA: { self: bSelf, call: bCall },
+    scene,
+  };
+}
+
+function classifyScoutIntegrity(
+  cleanSource: string,
+  integrity: { status?: string; reason?: string },
+  garbageCount: number,
+  isSubPart: boolean,
+  minRecoveryLength: number,
+): { status: string; isPureAdOrWatermark: boolean; cleanSource: string } {
+  let status = (integrity.status || 'ok').toLowerCase().trim();
+  if (isSubPart && (status === 'truncated' || status === 'uncertain')) {
+    status = 'ok';
+  }
+
+  const reasonStr = (integrity.reason || '').toLowerCase();
+  const isMainBodyCoherent = /liền mạch|nội dung chính|quảng cáo|loại bỏ|không lẫn truyện/i.test(reasonStr);
+  const isTrailingPunctuationOrDialogue = /(?:câu|lời)\s*thoại|(?:dấu|kết thúc|bỏ)\s*(?:phẩy|lửng|chấm lửng)|cắt ngang giữa/i.test(reasonStr);
+  const isPureAdOrWatermark =
+    cleanSource.trim().length === 0 ||
+    /không chứa nội dung truyện|chỉ có lời quảng cáo|chỉ có quảng cáo|quảng cáo chia sẻ|đường dẫn website|toàn bộ là quảng cáo/i.test(reasonStr) ||
+    /^(?:小说之家|如果您觉得|（\s*本书网址|https?:\/\/|www\.)/i.test(cleanSource.trim());
+
+  let normalizedSource = cleanSource;
+  if (isPureAdOrWatermark) {
+    return { status: 'ok', isPureAdOrWatermark: true, cleanSource: '' };
+  }
+
+  // Strictly preserve 'corrupted' status (e.g. mixed chapter from another novel, broken encoding)
+  if (status === 'corrupted') {
+    return { status: 'corrupted', isPureAdOrWatermark: false, cleanSource: normalizedSource };
+  }
+
+  if (
+    ['truncated', 'refetch', 'uncertain'].includes(status) &&
+    normalizedSource.length >= 300 &&
+    (isMainBodyCoherent || garbageCount > 0 || isTrailingPunctuationOrDialogue || normalizedSource.length >= minRecoveryLength)
+  ) {
+    if (/[，,]\s*$/u.test(normalizedSource.trimEnd())) {
+      normalizedSource = normalizedSource.trimEnd().replace(/[，,]\s*$/u, '。');
+    }
+    status = 'ok';
+  }
+
+  return { status, isPureAdOrWatermark: false, cleanSource: normalizedSource };
+}
+
+function findCharacterBySourceOrVi(
+  characters: State['registry']['characters'],
+  query: string,
+): State['registry']['characters'][number] | undefined {
+  const q = query.trim();
+  if (!q) return undefined;
+  const normQ = normalizeChineseNameForMatching(q);
+  return characters.find(
+    (c) =>
+      c.source === q ||
+      c.vi === q ||
+      normalizeChineseNameForMatching(c.source) === normQ ||
+      c.forms.some((f) => f.source === q || f.vi === q || normalizeChineseNameForMatching(f.source) === normQ),
+  );
+}
+
+function applyScoutDiscoveriesToRegistry(
+  state: State,
+  scoutData: Record<string, unknown>,
+  rawSegments: any[] = [],
+  effectiveChapter?: number,
+): { newCharCount: number; newLocCount: number; nameChangeCount: number } {
+  const collectedChars: Array<{
+    source?: string;
+    vi?: string;
+    gender?: string;
+    role?: string;
+    parentSource?: string;
+    parentVi?: string;
+  }> = Array.isArray(scoutData.newCharacters) ? [...(scoutData.newCharacters as any[])] : [];
+  for (const segRes of rawSegments) {
+    if (Array.isArray(segRes?.newCharacters)) {
+      collectedChars.push(...segRes.newCharacters);
+    }
+  }
+
+  const surnameMap = buildStorySurnameMap(state.registry.characters);
+  let newCharCount = 0;
+  for (const c of collectedChars) {
+    if (!c.source || !c.vi || isGenericNameForm(c.source)) continue;
+    if (isAiChapterScoutRejectedCharacter(c.source, c.vi, c.role)) continue;
+
+    const srcTrim = c.source.trim();
+    const genderClean =
+      c.gender === 'male' || c.gender === 'female' || c.gender === 'animal' ? c.gender : 'unknown';
+    const normalizedName = normalizeEntityVietnameseName(srcTrim, c.vi.trim(), {
+      gender: genderClean,
+      surnameMap,
+    });
+    const viTrim = normalizedName.vietnamese;
+    const normSrc = normalizeChineseNameForMatching(srcTrim);
+    const normVi = viTrim.normalize('NFC').toLowerCase();
+
+    // Update dynamic surname map immediately if this looks like a clean multi-char full name
+    if (srcTrim.length >= 2 && srcTrim.length <= 3 && !normalizedName.autoFlippedTitle) {
+      const firstWord = viTrim.split(/\s+/)[0];
+      const firstChar = srcTrim[0];
+      if (firstChar && firstWord && !surnameMap.has(firstChar)) {
+        surnameMap.set(firstChar, firstWord);
+      }
+    }
+
+    // 1. If AI indicates this is a short name/nickname of an existing parent character, attach as form on parent
+    if (c.parentSource || c.parentVi) {
+      const parent =
+        (c.parentSource ? findCharacterBySourceOrVi(state.registry.characters, c.parentSource) : undefined) ||
+        (c.parentVi ? findCharacterBySourceOrVi(state.registry.characters, c.parentVi) : undefined);
+      if (parent) {
+        if (!parent.forms.some((f) => normalizeChineseNameForMatching(f.source) === normSrc)) {
+          parent.forms.push({
+            id: 'F' + String(parent.forms.length + 1).padStart(2, '0'),
+            source: srcTrim,
+            vi: viTrim,
+            kind: srcTrim.length < parent.source.length ? 'short' : 'nickname',
+            validFrom: effectiveChapter,
+            evidence: [],
+          });
+        }
+        continue;
+      }
+    }
+
+    // 2. Merge script/lookalike variants of the same character (e.g. 曹老師 vs 曹老师, 凌天则 vs 淩天則)
+    const exactMatch = state.registry.characters.find(
+      (x) =>
+        normalizeChineseNameForMatching(x.source) === normSrc ||
+        x.forms.some((f) => normalizeChineseNameForMatching(f.source) === normSrc),
+    );
+    if (exactMatch) {
+      if (exactMatch.gender === 'unknown' && (genderClean === 'male' || genderClean === 'female')) {
+        exactMatch.gender = genderClean;
+        // Re-normalize title form (e.g. "Tào lão sư" -> "cô Tào") now that gender is confirmed
+        exactMatch.vi = normalizeEntityVietnameseName(exactMatch.source, exactMatch.vi, {
+          gender: exactMatch.gender,
+          surnameMap,
+        }).vietnamese;
+      }
+      if (!exactMatch.role && c.role) {
+        exactMatch.role = c.role;
+      }
+      if (!exactMatch.forms.some((f) => f.source === srcTrim)) {
+        exactMatch.forms.push({
+          id: 'F' + String(exactMatch.forms.length + 1).padStart(2, '0'),
+          source: srcTrim,
+          vi: exactMatch.vi,
+          kind: 'name',
+          validFrom: effectiveChapter,
+          evidence: [],
+        });
+      }
+      continue;
+    }
+
+    // 3. Auto-merge 2-char shortened given names (e.g. 滿娟 / Mãn Quyên -> 陈满娟 / Trần Mãn Quyên) if unique parent exists
+    if (normSrc.length === 2 && viTrim.split(/\s+/).length === 2) {
+      const parentCandidates = state.registry.characters.filter((x) => {
+        const xNorm = normalizeChineseNameForMatching(x.source);
+        const xViLower = x.vi.normalize('NFC').toLowerCase();
+        return xNorm.length === 3 && xNorm.endsWith(normSrc) && xViLower.endsWith(normVi);
+      });
+      if (parentCandidates.length === 1) {
+        const parent = parentCandidates[0]!;
+        if (!parent.forms.some((f) => normalizeChineseNameForMatching(f.source) === normSrc)) {
+          parent.forms.push({
+            id: 'F' + String(parent.forms.length + 1).padStart(2, '0'),
+            source: srcTrim,
+            vi: viTrim,
+            kind: 'short',
+            validFrom: effectiveChapter,
+            evidence: [],
+          });
+        }
+        continue;
+      }
+    }
+
+    const id = 'C' + String(state.registry.characters.length + 1).padStart(5, '0');
+    state.registry.characters.push({
+      id,
+      source: srcTrim,
+      vi: viTrim,
+      kind: genderClean === 'animal' ? 'animal' : 'person',
+      gender: genderClean === 'animal' ? 'unknown' : genderClean,
+      role: c.role || '',
+      firstChapter: effectiveChapter,
+      forms: [{ id: 'F01', source: srcTrim, vi: viTrim, kind: 'name', validFrom: effectiveChapter, evidence: [] }],
+    });
+    newCharCount++;
+  }
+
+  // Apply explicit surname/identity transitions (e.g. 郁心妍 -> 韩心妍 from chapter 338)
+  const nameChanges: Array<{
+    oldSource?: string;
+    newSource?: string;
+    newVi?: string;
+    effectiveFromChapter?: number;
+  }> = Array.isArray(scoutData.nameChanges) ? [...(scoutData.nameChanges as any[])] : [];
+  for (const segRes of rawSegments) {
+    if (Array.isArray(segRes?.nameChanges)) {
+      nameChanges.push(...segRes.nameChanges);
+    }
+  }
+  let nameChangeCount = 0;
+  for (const nc of nameChanges) {
+    const oldSrc = nc.oldSource?.trim();
+    const newSrc = nc.newSource?.trim();
+    const newVi = nc.newVi?.trim();
+    if (!oldSrc || !newSrc || !newVi || /[\u4e00-\u9fa5]/u.test(newVi)) continue;
+    const targetChar = findCharacterBySourceOrVi(state.registry.characters, oldSrc);
+    if (!targetChar) continue;
+
+    const eff = Number(nc.effectiveFromChapter) || effectiveChapter || 1;
+    const normOld = normalizeChineseNameForMatching(oldSrc);
+    const normNew = normalizeChineseNameForMatching(newSrc);
+
+    for (const f of targetChar.forms) {
+      const normF = normalizeChineseNameForMatching(f.source);
+      if ((normF === normOld || f.kind === 'name') && normF !== normNew) {
+        if (f.validTo === undefined || f.validTo >= eff) {
+          f.validTo = Math.max(1, eff - 1);
+        }
+      }
+    }
+    const existingNewForm = targetChar.forms.find((f) => normalizeChineseNameForMatching(f.source) === normNew);
+    if (existingNewForm) {
+      existingNewForm.vi = newVi;
+      existingNewForm.validFrom = existingNewForm.validFrom ?? eff;
+      existingNewForm.validTo = undefined;
+    } else {
+      targetChar.forms.push({
+        id: 'F' + String(targetChar.forms.length + 1).padStart(2, '0'),
+        source: newSrc,
+        vi: newVi,
+        kind: 'name',
+        validFrom: eff,
+        evidence: [],
+      });
+    }
+    nameChangeCount++;
+  }
+
+  // Harvest locations
+  const newLocations: Array<{ source?: string; vi?: string; type?: string }> = Array.isArray(scoutData.locations)
+    ? [...(scoutData.locations as any[])]
+    : [];
+  for (const segRes of rawSegments) {
+    if (Array.isArray(segRes?.locations)) {
+      newLocations.push(...segRes.locations);
+    }
+  }
+
+  let newLocCount = 0;
+  if (!state.registry.locations) state.registry.locations = [];
+  for (const loc of newLocations) {
+    if (!loc.source || !loc.vi) continue;
+    if (/[\u4e00-\u9fa5]/u.test(loc.vi)) continue;
+    const s = loc.source.trim();
+    const v = loc.vi.trim();
+    if (s.length <= 1) continue;
+    if (isToolFilterCommonNounOrTitle(s, v, loc.type)) continue;
+    const normLoc = normalizeChineseNameForMatching(s);
+    const exists = state.registry.locations.find(
+      (x) => normalizeChineseNameForMatching(x.source) === normLoc,
+    );
+    if (!exists) {
+      const id = 'L' + String(state.registry.locations.length + 1).padStart(5, '0');
+      state.registry.locations.push({
+        id,
+        source: s,
+        vi: v,
+        type: loc.type || 'location',
+      });
+      newLocCount++;
+    }
+  }
+
+  // Harvest directional relationships
+  const relations: Array<{
+    charA?: string;
+    charB?: string;
+    relation?: string;
+    suggestion?: string;
+    aToB?: { self?: string; call?: string };
+    bToA?: { self?: string; call?: string };
+  }> = Array.isArray(scoutData.relations) ? [...(scoutData.relations as any[])] : [];
+  for (const segRes of rawSegments) {
+    if (Array.isArray(segRes?.relations)) {
+      relations.push(...segRes.relations);
+    }
+  }
+
+  for (const r of relations) {
+    if (!r.charA || !r.charB) continue;
+    const from = findCharacterBySourceOrVi(state.registry.characters, r.charA);
+    const to = findCharacterBySourceOrVi(state.registry.characters, r.charB);
+    if (from && to && from.id !== to.id) {
+      const addr = parseDirectionalAddressFields(r);
+      const samples: Array<{ speakerId: string; listenerId: string; self: string; call: string; scene: string }> = [];
+      if (addr.aToB.self || addr.aToB.call || addr.scene) {
+        samples.push({
+          speakerId: from.id,
+          listenerId: to.id,
+          self: addr.aToB.self,
+          call: addr.aToB.call,
+          scene: addr.scene,
+        });
+      }
+      if (addr.bToA.self || addr.bToA.call) {
+        samples.push({
+          speakerId: to.id,
+          listenerId: from.id,
+          self: addr.bToA.self,
+          call: addr.bToA.call,
+          scene: addr.scene,
+        });
+      }
+
+      const existingRel = state.registry.relations.find((x) => x.fromId === from.id && x.toId === to.id);
+      if (!existingRel) {
+        state.registry.relations.push({
+          fromId: from.id,
+          toId: to.id,
+          fact: r.relation || '',
+          validFrom: effectiveChapter,
+          evidence: [],
+          samples,
+        });
+      } else {
+        const hadEmptyAddress = existingRel.samples.every((s) => !s.self && !s.call);
+        if (hadEmptyAddress && samples.length > 0) {
+          existingRel.fact = r.relation || existingRel.fact;
+          existingRel.samples = samples;
+        }
+      }
+    }
+  }
+
+  return { newCharCount, newLocCount, nameChangeCount };
+}
+
+const QWEN_V3_CHAT_MAX_TURNS = 6;
+const QWEN_V3_CHAT_MAX_CHARS = 90_000;
+const CJK_TOKEN_CHAR_PATTERN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/gu;
+const CHATGPT_V3_CHAT_MAX_TURNS = 8;
+const CHATGPT_V3_CHAT_MAX_TOKENS = 31_000;
+const CHATGPT_V3_TRANSLATION_MAX_CHARS = 52_000;
+const CHATGPT_V3_SCOUT_WAVE_MAX_CLUSTERS = 8;
+const CHATGPT_V3_SCOUT_MAX_CHARS = 50_000;
+const CHATGPT_V3_SCOUT_ESTIMATED_REPLY_TOKENS = 1_200;
+const CHATGPT_V3_SCOUT_ESTIMATED_REPLY_CHARS = 2_400;
+const MAX_V3_PAGE_RELOAD_RECOVERIES = 1;
+const MAX_V3_BROWSER_RESTART_RECOVERIES = 1;
+
+function estimateChatGptWebTokens(text: string): number {
+  if (!text) return 0;
+  const cjkMatches = text.match(CJK_TOKEN_CHAR_PATTERN);
+  const cjkChars = cjkMatches ? cjkMatches.length : 0;
+  const nonCjkChars = Math.max(0, text.length - cjkChars);
+  return Math.ceil(cjkChars * 1.15 + nonCjkChars * 0.45);
+}
+
+function estimateTranslationReplyBudget(sourceText: string): { chars: number; tokens: number } {
+  const cleanLen = Math.max(200, (sourceText || '').trim().length);
+  const estimatedViChars = Math.ceil(cleanLen * 3.85) + 120;
+  return {
+    chars: estimatedViChars,
+    tokens: Math.ceil(estimatedViChars * 0.45),
+  };
+}
+
+function v3ErrorChain(error: unknown): unknown[] {
+  const chain: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current) && chain.length < 8) {
+    seen.add(current);
+    chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return chain;
+}
+
+function v3SingleErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message.trim();
+  if (typeof error === 'string') return error.trim();
+  if (typeof error === 'object' && error !== null && 'message' in error) {
+    const msg = (error as { message?: unknown }).message;
+    if (typeof msg === 'string') return msg.trim();
+  }
+  try {
+    return String(error).trim();
+  } catch {
+    return 'Không rõ lỗi';
+  }
+}
+
+function fullErrorMessage(error: unknown): string {
+  const parts: string[] = [];
+  for (const item of v3ErrorChain(error)) {
+    const msg = v3SingleErrorMessage(item);
+    if (msg && !parts.some((existing) => existing.includes(msg))) {
+      parts.push(msg);
+    }
+  }
+  if (parts.length === 0) return 'Không rõ lỗi';
+  const joined = parts.join(' Nguyên nhân: ');
+  return joined.length <= 1200 ? joined : `${joined.slice(0, 1197)}...`;
+}
+
+function errorHasName(error: unknown, name: string): boolean {
+  return v3ErrorChain(error).some(
+    (item) => typeof item === 'object' && item !== null && (item as { name?: unknown }).name === name,
+  );
+}
+
+function isConversationVerificationError(error: unknown): boolean {
+  return errorHasName(error, 'ChatGptConversationVerificationError');
+}
+
+function isMessageTooLongError(error: unknown): boolean {
+  if (errorHasName(error, 'ChatGptMessageTooLongError')) return true;
+  const msg = fullErrorMessage(error);
+  return /(?:tin nhắn (?:bạn gửi |này )?quá dài|vui lòng chỉnh sửa và gửi lại|message (?:you submitted |you sent )?(?:is|was) too long|submit something shorter|HTTP\s*413\b|\b413\s+\/backend-api)/iu.test(
+    msg,
+  );
+}
+
+function splitSourceTextSmaller(
+  id: string,
+  chapterNumber: number,
+  text: string,
+  targetChars: number,
+): Array<{ id: string; number: number; title: string; text: string }> {
+  const safeTarget = Math.max(180, Math.floor(targetChars));
+  const byParts = splitLongChapterIntoParts({ id, number: chapterNumber, title: '', text }, safeTarget);
+  if (byParts.length > 1) return byParts;
+  const halves = splitSourceIntoBalancedHalves(text);
+  if (halves) {
+    return [
+      { id: `${id}-P1`, number: chapterNumber, title: '', text: halves[0] },
+      { id: `${id}-P2`, number: chapterNumber, title: '(phần 2)', text: halves[1] },
+    ];
+  }
+  return byParts;
+}
+
+function isWebAuthOrQuotaTerminalError(error: unknown): boolean {
+  if (
+    errorHasName(error, 'GeminiQuotaExceededError') ||
+    errorHasName(error, 'QwenQuotaExceededError') ||
+    errorHasName(error, 'ChatGptUsageLimitError')
+  ) {
+    return true;
+  }
+  const msg = fullErrorMessage(error);
+  if (/hết hạn mức sử dụng hiện tại|chưa có tài khoản|hãy đăng nhập|đăng nhập lại/iu.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+function isRecoverableWebSessionError(error: unknown): boolean {
+  if (isConversationVerificationError(error)) return true;
+  if (
+    v3ErrorChain(error).some(
+      (item) =>
+        (typeof item === 'object' &&
+          item !== null &&
+          'safeForFreshChatRecovery' in item &&
+          (item as { safeForFreshChatRecovery?: unknown }).safeForFreshChatRecovery === true) ||
+        errorHasName(item, 'ChatGptFreshChatRecoveryError') ||
+        errorHasName(item, 'ChatGptAutomationShutdownError') ||
+        errorHasName(item, 'ChatGptGenerationStopError') ||
+        errorHasName(item, 'QwenRateLimitError') ||
+        errorHasName(item, 'AiAccountRotatedError'),
+    )
+  ) {
+    return true;
+  }
+  const msg = fullErrorMessage(error);
+  return /(?:ô nhập vẫn còn|chưa tiếp nhận tin nhắn|tạm giới hạn tốc độ|HTTP\s*(?:429|5\d\d)|hết phiên|Cloudflare|Target page, context or browser has been closed|page\.reload|Out of Memory|bộ nhớ)/iu.test(
+    msg,
+  );
+}
+
+function isFatalOrInfraWebError(job: Host, error: unknown): boolean {
+  if (job.executionMode === 'api') return false;
+  if (isSafetyRefusalError(error)) return false;
+  return (
+    isConversationVerificationError(error) ||
+    isRecoverableWebSessionError(error) ||
+    isWebAuthOrQuotaTerminalError(error) ||
+    errorHasName(error, 'ChatGptNonRetryableSafetyError')
+  );
+}
+
+async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      reject(signal.reason ?? new Error('Đã hủy thao tác.'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+type WebChatRole = 'scout' | 'translation';
+
+function isChatGptWebJob(job: Host): boolean {
+  return job.executionMode !== 'api' && (job.aiProvider || job.provider || 'chatgpt') === 'chatgpt';
+}
+
+function resetChatGptWebChatState(job: Host): void {
+  const v3 = job.pipelineV3 as Host | undefined;
+  if (!v3) return;
+  v3.chatGptWebChatActive = false;
+  v3.chatGptWebChatNeedsFresh = true;
+  v3.chatGptWebChatTurns = 0;
+  v3.chatGptWebChatChars = 0;
+  v3.chatGptWebChatTokens = 0;
+}
+
+function canReuseChatGptWebChat(
+  job: Host,
+  role: WebChatRole,
+  projectedNext?: { chars?: number; tokens?: number },
+): boolean {
+  if (!isChatGptWebJob(job)) return false;
+  const v3 = (job.pipelineV3 ?? {}) as Host;
+  const turns = Number(v3.chatGptWebChatTurns ?? 0);
+  const chars = Number(v3.chatGptWebChatChars ?? 0);
+  const tokens = Number(v3.chatGptWebChatTokens ?? 0);
+  const maxTurns = role === 'scout' ? CHATGPT_V3_SCOUT_WAVE_MAX_CLUSTERS : CHATGPT_V3_CHAT_MAX_TURNS;
+  const maxChars = role === 'scout' ? CHATGPT_V3_SCOUT_MAX_CHARS : CHATGPT_V3_TRANSLATION_MAX_CHARS;
+  const nextChars = Math.max(0, Number(projectedNext?.chars ?? 0));
+  const nextTokens = Math.max(0, Number(projectedNext?.tokens ?? 0));
+  return (
+    Boolean(v3.chatGptWebChatActive)
+    && v3.chatGptWebChatRole === role
+    && job.conversationInitialized !== false
+    && !v3.chatGptWebChatNeedsFresh
+    && turns > 0
+    && turns < maxTurns
+    && chars + nextChars <= maxChars
+    && tokens + nextTokens <= CHATGPT_V3_CHAT_MAX_TOKENS
+  );
+}
+
+async function maxV3AccountRotations(host: Host, job: Host): Promise<number> {
+  const adapter = host.getAiAdapter ? host.getAiAdapter(job) : host.dependencies?.chatGpt;
+  if (adapter && typeof adapter.getProviderAccountCount === 'function') {
+    const count = await adapter.getProviderAccountCount().catch(() => 1);
+    if (Number.isFinite(count) && count > 1) {
+      // Allow 1 full cycle through all saved accounts + 1 wrap-back round when recovering transient stalls.
+      return Math.max(3, Math.trunc(count) + 1);
+    }
+  }
+  return 4;
+}
+
+/**
+ * Repair a missing leading chapter title ONLY when deterministic opening checks
+ * and an AI sentence-by-sentence audit confirm that the opening prose itself
+ * was completely translated (preventing blind header prepending on truncated starts).
+ */
+async function repairMissingLeadingChapterHeader(
+  host: Host,
+  job: Host,
+  segment: Host,
+  sourceText: string,
+  translatedText: string,
+  presentEntities: readonly { source: string; vi: string }[],
+  signal: AbortSignal,
+  safetyRefused: boolean,
+): Promise<{ ok: true; repairedText: string } | { ok: false; rejectedForOpeningGap: boolean; reason: string }> {
+  const candidate = inspectMissingLeadingHeader(
+    sourceText,
+    translatedText,
+    job.settings?.validation,
+    presentEntities,
+  );
+  if (!candidate) {
+    return {
+      ok: false,
+      rejectedForOpeningGap: chapterHeaderNumbers(sourceText).length === 1 && chapterHeaderNumbers(translatedText).length === 0,
+      reason: 'Không đủ bằng chứng toàn vẹn đoạn mở đầu để bù riêng tiêu đề chương.',
+    };
+  }
+
+  host.logActivity(
+    job,
+    `V3 · Thiếu dòng tiêu đề Chương ${candidate.chapterNumber}: đang đối chiếu đoạn mở đầu với nguyên văn trước khi dịch bù tiêu đề...`,
+    'info',
+    segment,
+  );
+  await host.checkpoint(job);
+
+  const rawPrompt = buildMissingChapterHeaderRepairPrompt(candidate);
+  const prompt = safetyRefused ? `${SAFETY_TRANSLATION_CONTEXT_PROMPT}\n\n---\n${rawPrompt}` : rawPrompt;
+  const response = await send(host, job, prompt, signal, false, false, { forceFreshChat: true });
+  if (isSafetyRefusalResponse(response)) {
+    throw new ChatGptSafetyRefusalError(`ChatGPT từ chối kiểm định tiêu đề chương: "${response.slice(0, 160)}"`);
+  }
+
+  const parsed = parseMissingChapterHeaderRepairResponse(response, candidate.chapterNumber);
+  if (!parsed.ok) {
+    host.logActivity(job, `V3 · Từ chối ghép bù tiêu đề Chương ${candidate.chapterNumber}: ${parsed.reason}`, 'warning', segment);
+    return { ok: false, rejectedForOpeningGap: true, reason: parsed.reason };
+  }
+
+  const normalizedHeader = normalizeVietnamesePunctuation(parsed.headerLine.trim());
+  const repairedText = `${normalizedHeader}\n\n${translatedText.trimStart()}`;
+  host.logActivity(
+    job,
+    `V3 · Đã kiểm định đủ nội dung mở đầu và ghép chuẩn tiêu đề "${normalizedHeader}".`,
+    'info',
+    segment,
+  );
+  return { ok: true, repairedText };
+}
+
+async function recoverWebInfrastructureFailure(
+  host: Host,
+  job: Host,
+  segment: Host | undefined,
+  error: unknown,
+  signal: AbortSignal,
+): Promise<'recovered' | 'rotated' | 'unrecoverable'> {
+  if (signal.aborted || job.executionMode === 'api') return 'unrecoverable';
+  const provider = String(job.aiProvider || job.provider || 'chatgpt');
+  const providerLabel =
+    provider === 'qwen'
+      ? 'Qwen AI'
+      : provider === 'kimi'
+        ? 'Kimi AI'
+        : provider === 'deepseek'
+          ? 'DeepSeek AI'
+          : provider === 'gemini'
+            ? 'Gemini AI'
+            : 'ChatGPT';
+
+  if (provider === 'deepseek' && isConversationVerificationError(error)) {
+    return 'unrecoverable';
+  }
+  if (errorHasName(error, 'AiAccountRotatedError')) {
+    const key = segment?.id || 'global';
+    job.pageReloadRecoveryAttempts ??= {};
+    job.browserRestartRecoveryAttempts ??= {};
+    // On quota rotation to a fresh account, avoid resetting full reload/restart loops infinitely; allow at most 1 clean reload only if not used.
+    if ((job.pageReloadRecoveryAttempts[key] ?? 0) > 0) {
+      job.pageReloadRecoveryAttempts[key] = MAX_V3_PAGE_RELOAD_RECOVERIES;
+    }
+    job.conversationInitialized = false;
+    job.conversationHasBasePrompt = false;
+    job.browserRecycleSegmentCount = 0;
+    job.browserRecyclePending = false;
+    resetChatGptWebChatState(job);
+    host.logActivity(
+      job,
+      `V3 · ${providerLabel} tự động đổi sang tài khoản kế tiếp (${fullErrorMessage(error)}) — thử lại sạch đoạn hiện tại.`,
+      'warning',
+      segment,
+    );
+    await host.checkpoint(job);
+    return 'rotated';
+  }
+  if (isWebAuthOrQuotaTerminalError(error)) {
+    return 'unrecoverable';
+  }
+  if (errorHasName(error, 'ChatGptNonRetryableSafetyError') && !isConversationVerificationError(error)) {
+    return 'unrecoverable';
+  }
+
+  const adapter = host.getAiAdapter ? host.getAiAdapter(job) : host.dependencies?.chatGpt;
+  if (!adapter) return 'unrecoverable';
+
+  const key = segment?.id || 'global';
+  job.pageReloadRecoveryAttempts ??= {};
+  job.browserRestartRecoveryAttempts ??= {};
+  const v3State = (job.pipelineV3 ??= {}) as Host;
+  const wrapAroundMap = (v3State.wrapAroundRotationAttempts ??= {}) as Record<string, number>;
+  const contextResetMap = (v3State.contextLimitResetAttempts ??= {}) as Record<string, number>;
+  const reloadUsed = Math.max(0, Math.trunc(job.pageReloadRecoveryAttempts[key] ?? 0));
+  const restartUsed = Math.max(0, Math.trunc(job.browserRestartRecoveryAttempts[key] ?? 0));
+  const detail = fullErrorMessage(error);
+  const isRateLimit = /HTTP\s*429|tạm giới hạn|rate limit|too many requests/iu.test(detail);
+  const isReasoningAndSendDisabled = /Suy luận:disabled[\s\S]*Gửi:aria-disabled/iu.test(detail);
+  const isContextWindowLimitError =
+    errorHasName(error, 'ChatGptFreshChatRecoveryError')
+    && /(?:cửa sổ ngữ cảnh (?:này )?đã đầy|ngữ cảnh đã đầy|context window is full|cuộc trò chuyện (?:này )?quá dài|conversation is too long|this conversation is too long|đã đạt giới hạn cuộc trò chuyện|reached the (?:message|conversation) limit|please start a new chat|bắt đầu một cuộc trò chuyện mới để tiếp tục)/iu.test(
+      detail,
+    );
+
+  // Chạm trần ngữ cảnh của đoạn chat đang mở -> xóa chat cũ và mở chat mới luôn (tránh reload vô ích trên chat đã đầy).
+  if (isContextWindowLimitError && (contextResetMap[key] ?? 0) < 1 && typeof adapter.startNewConversation === 'function') {
+    contextResetMap[key] = (contextResetMap[key] ?? 0) + 1;
+    resetChatGptWebChatState(job);
+    job.conversationInitialized = false;
+    job.conversationHasBasePrompt = false;
+    host.logActivity(
+      job,
+      `V3 · Đoạn chat hiện tại đã chạm trần ngữ cảnh ${providerLabel} — xóa chat cũ và mở chat mới ngay để chạy tiếp.`,
+      'warning',
+      segment,
+    );
+    await host.checkpoint(job);
+    try {
+      await adapter.startNewConversation();
+      job.conversationInitialized = true;
+      await host.checkpoint(job);
+      return 'recovered';
+    } catch (freshErr) {
+      host.logActivity(
+        job,
+        `V3 · Chưa chuyển thẳng sang chat mới được (${fullErrorMessage(freshErr)}); chuyển sang bước khôi phục kế tiếp.`,
+        'warning',
+        segment,
+      );
+    }
+  }
+
+  // Tầng 1: Tải lại trang sạch một lần trước khi gửi lại (tránh lặp mù trên tab lỗi)
+  if (reloadUsed < MAX_V3_PAGE_RELOAD_RECOVERIES && typeof adapter.reloadForRecovery === 'function') {
+    job.pageReloadRecoveryAttempts[key] = reloadUsed + 1;
+    resetChatGptWebChatState(job);
+    host.logActivity(
+      job,
+      `V3 · Khôi phục phiên ${providerLabel} mức 1/2 (tải lại trang sạch): ${detail}`,
+      'warning',
+      segment,
+    );
+    await host.checkpoint(job);
+    await sleepAbortable(isRateLimit ? 5000 : 400, signal);
+    try {
+      await adapter.reloadForRecovery();
+      await host.checkpoint(job);
+      return 'recovered';
+    } catch (reloadErr) {
+      host.logActivity(
+        job,
+        `V3 · Tải lại trang ${providerLabel} chưa xong (${fullErrorMessage(reloadErr)}); chuyển sang bước khôi phục kế tiếp.`,
+        'warning',
+        segment,
+      );
+      job.pageReloadRecoveryAttempts[key] = MAX_V3_PAGE_RELOAD_RECOVERIES;
+    }
+  }
+
+  // Nếu sau khi tải lại vẫn kẹt đúng Suy luận:disabled + Gửi:aria-disabled (ngưỡng chu kỳ ~75 lượt),
+  // bỏ qua bước khởi động lại toàn trình duyệt để chuyển thẳng sang xoay tài khoản, tiết kiệm ~20-25s mỗi lượt.
+  if (
+    restartUsed < MAX_V3_BROWSER_RESTART_RECOVERIES
+    && reloadUsed >= MAX_V3_PAGE_RELOAD_RECOVERIES
+    && isReasoningAndSendDisabled
+  ) {
+    job.browserRestartRecoveryAttempts[key] = MAX_V3_BROWSER_RESTART_RECOVERIES;
+    host.logActivity(
+      job,
+      `V3 · Sau tải lại vẫn kẹt Suy luận:disabled + Gửi:aria-disabled — bỏ qua khởi động lại trình duyệt để xoay tài khoản ngay.`,
+      'warning',
+      segment,
+    );
+  } else if (restartUsed < MAX_V3_BROWSER_RESTART_RECOVERIES && typeof adapter.restartForRecovery === 'function') {
+    // Tầng 2: Khởi động lại sạch Edge context cho lỗi kẹt trình duyệt / crash thật (giữ nguyên profile đăng nhập)
+    job.browserRestartRecoveryAttempts[key] = restartUsed + 1;
+    host.logActivity(
+      job,
+      `V3 · Khôi phục phiên ${providerLabel} mức 2/2 (khởi động lại sạch trình duyệt, giữ nguyên đăng nhập): ${detail}`,
+      'warning',
+      segment,
+    );
+    job.conversationInitialized = false;
+    job.conversationHasBasePrompt = false;
+    job.browserRecycleSegmentCount = 0;
+    job.browserRecyclePending = false;
+    resetChatGptWebChatState(job);
+    await host.checkpoint(job);
+    try {
+      await adapter.restartForRecovery();
+      await sleepAbortable(isRateLimit ? 5000 : 500, signal);
+      await host.checkpoint(job);
+      return 'recovered';
+    } catch (restartErr) {
+      host.logActivity(
+        job,
+        `V3 · Không thể khởi động lại trình duyệt ${providerLabel}: ${fullErrorMessage(restartErr)}`,
+        'warning',
+        segment,
+      );
+      return 'unrecoverable';
+    }
+  }
+
+  // Tầng 3: Xoay sang tài khoản kế tiếp; nếu đã xoay hết vòng các tài khoản, thử lại thêm 1 vòng sau hạ nhiệt ngắn
+  const hasForeignOrMultiMessageRisk = /(?:có nhiều tin nhắn|không tìm thấy marker sở hữu|không có marker sở hữu)/iu.test(
+    detail,
+  );
+  const isStalledComposerError =
+    /ô nhập vẫn còn|nút gửi không phản hồi|chưa tiếp nhận tin nhắn/iu.test(detail) &&
+    !isConversationVerificationError(error);
+  const isCleanInitialChatFailure =
+    !hasForeignOrMultiMessageRisk &&
+    /(?:không xác minh được tin nhắn đầu tiên|chưa cấp url \/c\/|gặp lỗi máy chủ\/mạng khi tạo chat|HTTP\s*(?:429|403|401))/iu.test(
+      detail,
+    );
+  if (
+    provider === 'chatgpt' &&
+    (isStalledComposerError || isCleanInitialChatFailure) &&
+    typeof adapter.rotateAccountOnStalledSubmit === 'function'
+  ) {
+    try {
+      let usedWrapAround = false;
+      let rotatedTo = await adapter.rotateAccountOnStalledSubmit(detail);
+      if (!rotatedTo && (wrapAroundMap[key] ?? 0) < 1) {
+        const wrapDelayMs = isReasoningAndSendDisabled ? 15_000 : 10_000;
+        host.logActivity(
+          job,
+          `V3 · Đã thử hết vòng tài khoản ChatGPT trên đoạn này — chờ ${Math.round(wrapDelayMs / 1000)}s hạ nhiệt trước khi quay lại thử vòng 2.`,
+          'warning',
+          segment,
+        );
+        await sleepAbortable(wrapDelayMs, signal);
+        rotatedTo = await adapter.rotateAccountOnStalledSubmit(detail, { allowCooldownWrapAround: true });
+        if (rotatedTo) {
+          usedWrapAround = true;
+          wrapAroundMap[key] = (wrapAroundMap[key] ?? 0) + 1;
+        }
+      }
+      if (rotatedTo) {
+        // Tài khoản dự phòng ở vòng 1 được phép 1 lần reload nếu gặp lỗi mạng thoáng qua (không restart toàn Edge);
+        // vòng quay lại (wrap-around) chỉ thử 1 lần sạch để tránh lặp vô hạn.
+        job.pageReloadRecoveryAttempts[key] = usedWrapAround ? MAX_V3_PAGE_RELOAD_RECOVERIES : 0;
+        job.browserRestartRecoveryAttempts[key] = MAX_V3_BROWSER_RESTART_RECOVERIES;
+        job.conversationInitialized = false;
+        job.conversationHasBasePrompt = false;
+        job.browserRecycleSegmentCount = 0;
+        job.browserRecyclePending = false;
+        resetChatGptWebChatState(job);
+        host.logActivity(
+          job,
+          usedWrapAround
+            ? `V3 · Quay lại tài khoản "${rotatedTo}" cho vòng dự phòng thứ 2 trên đoạn hiện tại.`
+            : `V3 · Tự động xoay sang tài khoản "${rotatedTo}" và thử lại sạch.`,
+          'warning',
+          segment,
+        );
+        await host.checkpoint(job);
+        return 'rotated';
+      }
+    } catch (rotateErr) {
+      host.logActivity(
+        job,
+        `V3 · Không thể xoay tài khoản ChatGPT dự phòng: ${fullErrorMessage(rotateErr)}`,
+        'warning',
+        segment,
+      );
+    }
+  }
+
+  return 'unrecoverable';
 }
 
 async function send(
@@ -264,12 +1287,63 @@ async function send(
   prompt: string,
   signal: AbortSignal,
   analysis: boolean,
+  reasoning = false,
+  options: { forceFreshChat?: boolean; webChatRole?: WebChatRole; projectedNext?: { chars?: number; tokens?: number } } = {},
 ): Promise<string> {
   if (signal.aborted) throw signal.reason;
   const adapter = host.getAiAdapter ? host.getAiAdapter(job) : host.dependencies.chatGpt;
   await adapter.ensureReady();
+  const isQwenWeb = job.executionMode !== 'api' && (job.aiProvider || job.provider) === 'qwen';
+  const isChatGptWeb = isChatGptWebJob(job);
+  const webRole: WebChatRole = options.webChatRole ?? (analysis ? 'scout' : 'translation');
   if (job.executionMode !== 'api') {
-    await adapter.startNewConversation();
+    if (isQwenWeb) {
+      const state = (job.pipelineV3 ?? {}) as Host;
+      const turns = Number(state.qwenChatTurns ?? 0);
+      const chars = Number(state.qwenChatChars ?? 0);
+      const canReuseRunnerFreshChat = !state.qwenChatActive && job.conversationInitialized === true && Number(job.conversationSegmentCount ?? 0) === 0;
+      const needsFresh =
+        Boolean(options.forceFreshChat) ||
+        (!state.qwenChatActive && !canReuseRunnerFreshChat) ||
+        job.conversationInitialized === false ||
+        Boolean(state.qwenNeedsFreshChat) ||
+        turns >= QWEN_V3_CHAT_MAX_TURNS ||
+        chars >= QWEN_V3_CHAT_MAX_CHARS;
+      if (needsFresh) {
+        await adapter.startNewConversation();
+        job.conversationInitialized = true;
+        job.conversationSegmentCount = 0;
+        job.conversationAccumulatedCharacters = 0;
+        state.qwenChatActive = true;
+        state.qwenNeedsFreshChat = false;
+        state.qwenChatTurns = 0;
+        state.qwenChatChars = 0;
+      } else if (canReuseRunnerFreshChat) {
+        state.qwenChatActive = true;
+        state.qwenNeedsFreshChat = false;
+        state.qwenChatTurns = 0;
+        state.qwenChatChars = 0;
+      }
+    } else if (isChatGptWeb) {
+      const state = (job.pipelineV3 ?? {}) as Host;
+      const estimatedNext = options.projectedNext ?? {
+        chars: prompt.length + (analysis ? CHATGPT_V3_SCOUT_ESTIMATED_REPLY_CHARS : 0),
+        tokens: estimateChatGptWebTokens(prompt) + (analysis ? CHATGPT_V3_SCOUT_ESTIMATED_REPLY_TOKENS : 0),
+      };
+      const reuse = !options.forceFreshChat && canReuseChatGptWebChat(job, webRole, estimatedNext);
+      if (!reuse) {
+        await adapter.startNewConversation();
+        job.conversationInitialized = true;
+        state.chatGptWebChatActive = false;
+        state.chatGptWebChatRole = webRole;
+        state.chatGptWebChatTurns = 0;
+        state.chatGptWebChatChars = 0;
+        state.chatGptWebChatTokens = 0;
+        state.chatGptWebChatNeedsFresh = false;
+      }
+    } else {
+      await adapter.startNewConversation();
+    }
   }
   const audit = (job.pipelineV3.audit ??= []);
   const row: Host = {
@@ -291,15 +1365,45 @@ async function send(
     const result = await adapter.sendAndWait(prompt, {
       signal,
       timeoutMs: analysis ? 600000 : 900000,
-      reasoning: false,
+      reasoning,
+      onNotice: (message: string, tone = 'warning') => {
+        host.logActivity(job, `V3 · ${message}`, tone);
+      },
     });
     row.responseCharacters = result.length;
     row.status = 'received';
+    if (isQwenWeb && job.pipelineV3) {
+      job.pipelineV3.qwenChatActive = true;
+      job.pipelineV3.qwenNeedsFreshChat = false;
+      job.pipelineV3.qwenChatTurns = Number(job.pipelineV3.qwenChatTurns ?? 0) + 1;
+      job.pipelineV3.qwenChatChars = Number(job.pipelineV3.qwenChatChars ?? 0) + prompt.length + result.length;
+    } else if (isChatGptWeb && job.pipelineV3) {
+      if (options.forceFreshChat) {
+        job.pipelineV3.chatGptWebChatActive = false;
+        job.pipelineV3.chatGptWebChatNeedsFresh = true;
+      } else {
+        job.pipelineV3.chatGptWebChatActive = true;
+        job.pipelineV3.chatGptWebChatRole = webRole;
+        job.pipelineV3.chatGptWebChatNeedsFresh = false;
+        job.pipelineV3.chatGptWebChatTurns = Number(job.pipelineV3.chatGptWebChatTurns ?? 0) + 1;
+        job.pipelineV3.chatGptWebChatChars =
+          Number(job.pipelineV3.chatGptWebChatChars ?? 0) + prompt.length + result.length;
+        job.pipelineV3.chatGptWebChatTokens =
+          Number(job.pipelineV3.chatGptWebChatTokens ?? 0)
+          + estimateChatGptWebTokens(prompt)
+          + estimateChatGptWebTokens(result);
+      }
+    }
     if (directory) await fs.writeFile(path.join(directory, prefix + '-response.txt'), result);
     return result;
   } catch (e) {
     row.status = 'error';
     row.error = String(e);
+    if (isQwenWeb && job.pipelineV3) {
+      job.pipelineV3.qwenNeedsFreshChat = true;
+    } else if (isChatGptWeb) {
+      resetChatGptWebChatState(job);
+    }
     throw e;
   } finally {
     row.finishedAt = new Date().toISOString();
@@ -336,8 +1440,14 @@ async function bootstrap(host: Host, job: Host, signal: AbortSignal): Promise<vo
       if (isGenericNameForm(c.chinese)) continue;
       const reading = transcribeHanViet(c.chinese) || transcribeHanViet(tify(c.chinese));
       if (!reading) continue;
-      if (isNonEntityOrCommonWord(c.chinese, reading)) continue;
-      const existing = state.registry.characters.find((x) => x.source === c.chinese);
+      if (isToolFilterCommonNounOrTitle(c.chinese, reading)) continue;
+      const normChinese = normalizeChineseNameForMatching(c.chinese);
+      const existing = state.registry.characters.find(
+        (x) =>
+          x.source === c.chinese ||
+          (normalizeChineseNameForMatching(x.source) === normChinese &&
+            x.vi.normalize('NFC').toLowerCase() === reading.normalize('NFC').toLowerCase()),
+      );
       if (!existing) {
         const id = 'C' + String(state.registry.characters.length + 1).padStart(5, '0');
         state.registry.characters.push({
@@ -372,12 +1482,33 @@ async function executeClusterScout(
   signal: AbortSignal,
   services: PipelineServices,
 ): Promise<void> {
+  const isChatGptWeb = isChatGptWebJob(job);
+  const maxWaves = isChatGptWeb ? CHATGPT_V3_SCOUT_WAVE_MAX_CLUSTERS : 1;
+  let cursor = startIndex;
+
+  for (let wave = 0; wave < maxWaves; wave++) {
+    if (signal.aborted || cursor >= job.segments.length) break;
+    if (wave > 0 && !canReuseChatGptWebChat(job, 'scout')) break;
+    const outcome = await executeSingleClusterScoutPass(host, job, cursor, signal, services, wave > 0);
+    if (outcome.done || outcome.hadIntegrityIssue || outcome.reachedChatBudget || outcome.nextIndex <= cursor) break;
+    cursor = outcome.nextIndex;
+  }
+}
+
+async function executeSingleClusterScoutPass(
+  host: Host,
+  job: Host,
+  startIndex: number,
+  signal: AbortSignal,
+  _services: PipelineServices,
+  isWaveContinuation = false,
+): Promise<{ done: boolean; nextIndex: number; hadIntegrityIssue: boolean; reachedChatBudget?: boolean }> {
   const state = job.pipelineV3 as State;
   const segmentsToScout: Host[] = [];
   let totalChars = 0;
   const mode = job.executionMode || 'web';
   const provider = job.aiProvider || job.provider || 'chatgpt';
-  
+
   // Nguồn giới hạn chuẩn duy nhất từ aiProviderLimits:
   // - Gemini API: 50.000 ký tự (context 1M token)
   // - DeepSeek API: 36.000 ký tự (context 64k-128k token)
@@ -399,7 +1530,57 @@ async function executeClusterScout(
     }
   }
 
-  if (segmentsToScout.length === 0) return;
+  if (segmentsToScout.length === 0) {
+    return { done: true, nextIndex: job.segments.length, hadIntegrityIssue: false };
+  }
+  const clusterNextIndex = segmentsToScout[segmentsToScout.length - 1]!.index + 1;
+
+  const knownEntities = state.registry.characters.map((c) => ({
+    chinese: c.source,
+    vietnamese: c.vi,
+    gender: c.gender,
+    aliases: c.forms.filter((f) => f.source !== c.source).map((f) => `${f.source} -> ${f.vi}`),
+  }));
+  const knownLocations = (state.registry.locations || []).map((l) => ({
+    chinese: l.source,
+    vietnamese: l.vi,
+  }));
+
+  const segmentInputs = segmentsToScout.map((s) => ({
+    segmentId: s.id,
+    sourceText: s.sourceText,
+    chapterNumber: s.index + 1,
+  }));
+  const clusterSourceCombined = segmentInputs.map((s) => s.sourceText).join('\n');
+  const maxKnownListChars = mode === 'api'
+    ? 60_000
+    : Math.max(1200, Math.floor((limits.safeTotalMessageChars - totalChars - 3600) * 0.7));
+  const surnameRulesText = buildSurnameRulesText(state.registry.characters, clusterSourceCombined);
+
+  if (isWaveContinuation) {
+    const candidatePrompt = compileClusterScoutPrompt({
+      segments: segmentInputs,
+      knownEntities,
+      knownLocations,
+      surnameRulesText,
+      maxKnownListChars,
+      compactContinuationTurn: true,
+    });
+    const projectedWave = {
+      chars: candidatePrompt.length + CHATGPT_V3_SCOUT_ESTIMATED_REPLY_CHARS,
+      tokens: estimateChatGptWebTokens(candidatePrompt) + CHATGPT_V3_SCOUT_ESTIMATED_REPLY_TOKENS,
+    };
+    if (!canReuseChatGptWebChat(job, 'scout', projectedWave)) {
+      const v3State = (job.pipelineV3 ?? {}) as Host;
+      host.logActivity(
+        job,
+        `V3 · Chat trinh sát đã đầy mức an toàn (~${Number(v3State.chatGptWebChatTokens ?? 0).toLocaleString('vi-VN')} tokens / ${Number(v3State.chatGptWebChatTurns ?? 0)} lượt) — chuyển sang xóa chat trinh sát và bắt đầu dịch.`,
+        'info',
+        job.segments[startIndex],
+      );
+      return { done: false, nextIndex: startIndex, hadIntegrityIssue: false, reachedChatBudget: true };
+    }
+  }
 
   state.stage = 'analysis';
   const startNum = segmentsToScout[0]!.index + 1;
@@ -412,42 +1593,49 @@ async function executeClusterScout(
   );
   await host.checkpoint(job);
 
-  const knownEntities = state.registry.characters.map((c) => ({
-    chinese: c.source,
-    vietnamese: c.vi,
-  }));
-  const knownLocations = (state.registry.locations || []).map((l) => ({
-    chinese: l.source,
-    vietnamese: l.vi,
-  }));
-
-  const segmentInputs = segmentsToScout.map((s) => ({
-    segmentId: s.id,
-    sourceText: s.sourceText,
-    chapterNumber: s.index + 1,
-  }));
-
-  const scoutPrompt = compileClusterScoutPrompt({
-    segments: segmentInputs,
-    knownEntities,
-    knownLocations,
-  });
-
   let scoutData: Record<string, unknown> | null = null;
   let scoutAttempts = 0;
   const maxScoutAttempts = 2;
   let clusterSafetyRefused = false;
+  let clusterInfraRecoveries = 0;
+  let clusterAccountRotations = 0;
+  const maxClusterRotations = await maxV3AccountRotations(host, job);
 
   while (scoutAttempts < maxScoutAttempts) {
     scoutAttempts++;
     try {
+      const compactWave = isWaveContinuation && canReuseChatGptWebChat(job, 'scout') && scoutAttempts === 1 && !clusterSafetyRefused;
+      const scoutPrompt = compileClusterScoutPrompt({
+        segments: segmentInputs,
+        knownEntities,
+        knownLocations,
+        surnameRulesText,
+        maxKnownListChars,
+        compactContinuationTurn: compactWave,
+      });
       const baseScout = clusterSafetyRefused
         ? `${SAFETY_TRANSLATION_CONTEXT_PROMPT}\n\n---\n${scoutPrompt}`
         : scoutPrompt;
       const currentPrompt = scoutAttempts > 1 && !clusterSafetyRefused
         ? `${baseScout}\n\nLƯU Ý BẮT BUỘC: Lần trước định dạng trả lời không phải JSON. BẮT BUỘC chỉ trả về duy nhất 1 khối JSON chuẩn, tuyệt đối không dịch văn bản hay thêm bất kỳ lời dẫn nào!`
         : baseScout;
-      const scoutResponse = await send(host, job, currentPrompt, signal, true);
+      const projectedScout = {
+        chars: currentPrompt.length + CHATGPT_V3_SCOUT_ESTIMATED_REPLY_CHARS,
+        tokens: estimateChatGptWebTokens(currentPrompt) + CHATGPT_V3_SCOUT_ESTIMATED_REPLY_TOKENS,
+      };
+      const scoutResponse = await send(
+        host,
+        job,
+        currentPrompt,
+        signal,
+        true,
+        false,
+        {
+          forceFreshChat: clusterSafetyRefused || scoutAttempts > 1,
+          webChatRole: 'scout',
+          projectedNext: projectedScout,
+        },
+      );
       if (isSafetyRefusalResponse(scoutResponse)) {
         throw new ChatGptSafetyRefusalError(`AI từ chối trinh sát chùm vì lý do an toàn: "${scoutResponse.slice(0, 160)}"`);
       }
@@ -455,12 +1643,36 @@ async function executeClusterScout(
       break;
     } catch (scoutErr) {
       if (signal.aborted) throw signal.reason;
+      if (isMessageTooLongError(scoutErr)) {
+        host.logActivity(
+          job,
+          `V3 · Prompt trinh sát chùm vượt giới hạn ChatGPT (${fullErrorMessage(scoutErr)}). Chuyển sang trinh sát lẻ từng đoạn nhỏ hơn.`,
+          'warning',
+          job.segments[startIndex],
+        );
+        return { done: true, nextIndex: clusterNextIndex, hadIntegrityIssue: true };
+      }
+      if (isFatalOrInfraWebError(job, scoutErr)) {
+        const outcome = await recoverWebInfrastructureFailure(host, job, job.segments[startIndex], scoutErr, signal);
+        if (outcome === 'rotated' && clusterAccountRotations < maxClusterRotations) {
+          clusterAccountRotations += 1;
+          clusterInfraRecoveries = 0;
+          scoutAttempts = Math.max(0, scoutAttempts - 1);
+          continue;
+        }
+        if (outcome === 'recovered' && clusterInfraRecoveries < 2) {
+          clusterInfraRecoveries += 1;
+          scoutAttempts = Math.max(0, scoutAttempts - 1);
+          continue;
+        }
+        throw scoutErr;
+      }
       if (isSafetyRefusalError(scoutErr)) {
         clusterSafetyRefused = true;
       }
       host.logActivity(
         job,
-        `V3 · Trinh sát chùm chưa nhận được JSON hợp lệ (thử lần ${scoutAttempts}/${maxScoutAttempts}): ${String(scoutErr)}`,
+        `V3 · Trinh sát chùm chưa nhận được JSON hợp lệ (thử lần ${scoutAttempts}/${maxScoutAttempts}): ${fullErrorMessage(scoutErr)}`,
         'warning',
         job.segments[startIndex],
       );
@@ -480,7 +1692,7 @@ async function executeClusterScout(
       'warning',
       job.segments[startIndex],
     );
-    return;
+    return { done: true, nextIndex: clusterNextIndex, hadIntegrityIssue: true };
   }
 
   // 1. Ánh xạ kết quả integrity và garbage riêng biệt theo từng segmentId
@@ -542,19 +1754,15 @@ async function executeClusterScout(
       cleanSource = cleanSource.trimEnd().replace(/[，,]([”"』」\s]*)$/u, '。$1');
     }
 
-    const reasonStr = (integrity.reason || '').toLowerCase();
-    const isMainBodyCoherent = /liền mạch|nội dung chính|quảng cáo|loại bỏ|không lẫn truyện/i.test(reasonStr);
-    const isTrailingPunctuationOrDialogue = /(?:câu|lời)\s*thoại|(?:dấu|kết thúc|bỏ)\s*(?:phẩy|lửng|chấm lửng)|cắt ngang giữa/i.test(reasonStr);
-    const isPureAdOrWatermark = cleanSource.trim().length === 0
-      || /không chứa nội dung truyện|chỉ có lời quảng cáo|chỉ có quảng cáo|quảng cáo chia sẻ|đường dẫn website|toàn bộ là quảng cáo/i.test(reasonStr)
-      || /^(?:小说之家|如果您觉得|（\s*本书网址|https?:\/\/|www\.)/i.test(cleanSource.trim());
-
-    if (isPureAdOrWatermark) {
-      integrityStatus = 'ok';
-      cleanSource = '';
-    } else if (cleanSource.length >= 300 && (isMainBodyCoherent || segGarbage.length > 0 || isTrailingPunctuationOrDialogue || cleanSource.length >= 800)) {
-      integrityStatus = 'ok';
-    }
+    const integrityCheck = classifyScoutIntegrity(
+      cleanSource,
+      integrity,
+      segGarbage.length,
+      isSubPart,
+      800,
+    );
+    integrityStatus = integrityCheck.status;
+    cleanSource = integrityCheck.cleanSource;
 
     // Nếu phát hiện chương bị cụt (truncated), lẫn truyện/quảng cáo (corrupted) hoặc chưa rõ (uncertain):
     // TUYỆT ĐỐI KHÔNG đánh dấu scoutDone = true!
@@ -572,100 +1780,27 @@ async function executeClusterScout(
       continue;
     }
 
+    const sceneSummary = typeof segRes.sceneSummary === 'string' ? segRes.sceneSummary.trim() : undefined;
+    const rawSceneState = typeof segRes.sceneState === 'string' ? segRes.sceneState.toLowerCase().trim() : '';
+    const sceneState = rawSceneState === 'tense' || rawSceneState === 'hostile' ? 'tense' : 'normal';
+
     s.preparedV3 = {
       cleanSource,
       scoutDone: true,
+      ...(sceneSummary ? { sceneSummary } : {}),
+      sceneState,
     };
     s.sourceText = cleanSource;
     successfulScoutCount++;
   }
 
-  // 2. Thu hoạch nhân vật mới toàn chùm
-  const newCharacters = Array.isArray(scoutData.newCharacters) ? scoutData.newCharacters : [];
-  // Gom cả nhân vật khai báo bên trong từng segment nếu có
-  for (const segRes of rawSegments) {
-    if (Array.isArray(segRes.newCharacters)) {
-      newCharacters.push(...segRes.newCharacters);
-    }
-  }
-
-  let newCharCount = 0;
-  for (const c of newCharacters as Array<{ source?: string; vi?: string; gender?: string; role?: string }>) {
-    if (!c.source || !c.vi || isGenericNameForm(c.source)) continue;
-    if (isNonEntityOrCommonWord(c.source, c.vi, c.role)) continue;
-    if (/[\u4e00-\u9fa5]/u.test(c.vi)) continue;
-    const exists = state.registry.characters.find((x) => x.source === c.source);
-    if (!exists) {
-      const id = 'C' + String(state.registry.characters.length + 1).padStart(5, '0');
-      state.registry.characters.push({
-        id,
-        source: c.source,
-        vi: c.vi,
-        kind: c.gender === 'animal' ? 'animal' : 'person',
-        gender: (c.gender as 'male' | 'female' | 'unknown') || 'unknown',
-        role: c.role || '',
-        forms: [{ id: 'F01', source: c.source, vi: c.vi, kind: 'name', evidence: [] }],
-      });
-      newCharCount++;
-    }
-  }
-
-  // 3. Thu hoạch địa danh mới toàn chùm
-  const newLocations = Array.isArray(scoutData.locations) ? scoutData.locations : [];
-  for (const segRes of rawSegments) {
-    if (Array.isArray(segRes.locations)) {
-      newLocations.push(...segRes.locations);
-    }
-  }
-
-  let newLocCount = 0;
-  if (!state.registry.locations) state.registry.locations = [];
-  for (const loc of newLocations as Array<{ source?: string; vi?: string; type?: string }>) {
-    if (!loc.source || !loc.vi) continue;
-    if (/[\u4e00-\u9fa5]/u.test(loc.vi)) continue;
-    const s = loc.source.trim();
-    const v = loc.vi.trim();
-    if (s.length <= 1) continue;
-    const exists = state.registry.locations.find((x) => x.source === s);
-    if (!exists) {
-      const id = 'L' + String(state.registry.locations.length + 1).padStart(5, '0');
-      state.registry.locations.push({
-        id,
-        source: s,
-        vi: v,
-        type: loc.type || 'location',
-      });
-      newLocCount++;
-    }
-  }
-
-  // 4. Thu hoạch quan hệ mới toàn chùm
-  const relations = Array.isArray(scoutData.relations) ? scoutData.relations : [];
-  for (const segRes of rawSegments) {
-    if (Array.isArray(segRes.relations)) {
-      relations.push(...segRes.relations);
-    }
-  }
-
-  for (const r of relations as Array<{ charA?: string; charB?: string; relation?: string; suggestion?: string }>) {
-    if (!r.charA || !r.charB) continue;
-    const from = state.registry.characters.find((c) => c.source === r.charA || c.vi === r.charA);
-    const to = state.registry.characters.find((c) => c.source === r.charB || c.vi === r.charB);
-    if (from && to && from.id !== to.id) {
-      const existingRel = state.registry.relations.find((x) => x.fromId === from.id && x.toId === to.id);
-      if (!existingRel) {
-        state.registry.relations.push({
-          fromId: from.id,
-          toId: to.id,
-          fact: r.relation || '',
-          evidence: [],
-          samples: r.suggestion
-            ? [{ speakerId: from.id, listenerId: to.id, self: '', call: '', scene: r.suggestion }]
-            : [],
-        });
-      }
-    }
-  }
+  const clusterStartChapter = parseSegmentChapterNumber(segmentsToScout[0]?.id || '');
+  const { newCharCount, newLocCount } = applyScoutDiscoveriesToRegistry(
+    state,
+    scoutData,
+    rawSegments,
+    clusterStartChapter,
+  );
 
   host.logActivity(
     job,
@@ -677,6 +1812,11 @@ async function executeClusterScout(
   memoryProjection(job);
   await host.saveJobMemory(job);
   await host.checkpoint(job);
+  return {
+    done: false,
+    nextIndex: clusterNextIndex,
+    hadIntegrityIssue: successfulScoutCount < segmentsToScout.length,
+  };
 }
 
 async function flushPendingHanRepairs(
@@ -721,7 +1861,11 @@ async function flushPendingHanRepairs(
   });
 
   try {
-    const repairResponse = await send(host, job, repairPrompt, signal, false);
+    const useReasoningRepair =
+      (job.aiProvider === 'chatgpt' || job.aiProvider === 'qwen') && job.executionMode !== 'api';
+    const repairResponse = await send(host, job, repairPrompt, signal, false, useReasoningRepair, {
+      forceFreshChat: true,
+    });
     const parsed = localizedRepairBatchResponseError(repairResponse, allTargets.map((t) => ({ targetId: t.targetId, text: t.sentence, start: 0, end: 0 })));
     const successfullyRepairedIds = new Set<string>();
 
@@ -794,7 +1938,9 @@ async function processBatch(
   const state = job.pipelineV3 as State;
   try {
     if (signal.aborted) return false;
-    let prepared = segment.preparedV3 as { cleanSource: string; scoutDone?: boolean } | undefined;
+    let prepared = segment.preparedV3 as
+      | { cleanSource: string; scoutDone?: boolean; sceneSummary?: string; sceneState?: 'normal' | 'tense' | 'hostile' }
+      | undefined;
     if (prepared?.cleanSource && segment.sourceText && prepared.cleanSource !== segment.sourceText) {
       prepared.cleanSource = segment.sourceText;
     }
@@ -803,7 +1949,9 @@ async function processBatch(
     // === LƯỢT 1: TRINH SÁT, KIỂM TRA ĐỨT TRANG & ĐỊNH VỊ RÁC ===
     if (!prepared?.scoutDone) {
       await executeClusterScout(host, job, segment.index, signal, services);
-      prepared = segment.preparedV3 as { cleanSource: string; scoutDone?: boolean } | undefined;
+      prepared = segment.preparedV3 as
+        | { cleanSource: string; scoutDone?: boolean; sceneSummary?: string; sceneState?: 'normal' | 'tense' | 'hostile' }
+        | undefined;
     }
 
     if (!prepared?.scoutDone) {
@@ -841,7 +1989,7 @@ async function processBatch(
         const chapterLabel = chapters.length > 5
           ? `${chapters[0]!.number}..${chapters[chapters.length - 1]!.number} (${chapters.length} chương)`
           : chapters.map((c) => c.number).join(', ');
-        host.logActivity(
+          host.logActivity(
           job,
           `V3 · Lượt 1/2: Trinh sát nguồn ${chapterLabel}; kiểm tra rác, đứt trang, nhân vật và xưng hô.`,
           'info',
@@ -852,33 +2000,47 @@ async function processBatch(
         const knownEntities = state.registry.characters.map((c) => ({
           chinese: c.source,
           vietnamese: c.vi,
+          gender: c.gender,
+          aliases: c.forms.filter((f) => f.source !== c.source).map((f) => `${f.source} -> ${f.vi}`),
         }));
         const knownLocations = (state.registry.locations || []).map((l) => ({
           chinese: l.source,
           vietnamese: l.vi,
         }));
-        const scoutPrompt = compileChapterScoutPrompt({
-          segmentId: segment.id,
-          sourceText: segment.sourceText,
-          knownEntities,
-          knownLocations,
-        });
+        const singleLimits = getProviderLimits(job.aiProvider || job.provider || 'chatgpt', job.executionMode === 'api' ? 'api' : 'web');
+        let singleMaxKnownChars = job.executionMode === 'api'
+          ? 60_000
+          : Math.max(1000, Math.floor((singleLimits.safeTotalMessageChars - segment.sourceText.length - 3400) * 0.7));
 
         let scoutData: Record<string, unknown> | null = null;
         let scoutAttempts = 0;
         const maxScoutAttempts = 2;
         let scoutSafetyRefused = false;
+        let singleInfraRecoveries = 0;
+        let singleAccountRotations = 0;
+        const maxSingleRotations = await maxV3AccountRotations(host, job);
 
         while (scoutAttempts < maxScoutAttempts) {
           scoutAttempts++;
           try {
+            const scoutPrompt = compileChapterScoutPrompt({
+              segmentId: segment.id,
+              sourceText: segment.sourceText,
+              knownEntities,
+              knownLocations,
+              surnameRulesText: buildSurnameRulesText(state.registry.characters, segment.sourceText),
+              maxKnownListChars: singleMaxKnownChars,
+            });
             const baseScout = scoutSafetyRefused
               ? `${SAFETY_TRANSLATION_CONTEXT_PROMPT}\n\n---\n${scoutPrompt}`
               : scoutPrompt;
             const currentScoutPrompt = scoutAttempts > 1 && !scoutSafetyRefused
               ? `${baseScout}\n\nLƯU Ý BẮT BUỘC: Lần trước định dạng trả lời không phải JSON. BẮT BUỘC chỉ trả về duy nhất 1 khối JSON chuẩn, tuyệt đối không dịch văn bản hay thêm bất kỳ lời dẫn nào!`
               : baseScout;
-            const scoutResponse = await send(host, job, currentScoutPrompt, signal, true);
+            const scoutResponse = await send(host, job, currentScoutPrompt, signal, true, false, {
+              forceFreshChat: true,
+              webChatRole: 'scout',
+            });
             if (isSafetyRefusalResponse(scoutResponse)) {
               throw new ChatGptSafetyRefusalError(`AI từ chối trinh sát vì lý do an toàn: "${scoutResponse.slice(0, 160)}"`);
             }
@@ -886,12 +2048,40 @@ async function processBatch(
             break;
           } catch (scoutErr) {
             if (signal.aborted) throw signal.reason;
+            if (isMessageTooLongError(scoutErr)) {
+              if (singleMaxKnownChars > 0) {
+                singleMaxKnownChars = singleMaxKnownChars > 600 ? 400 : 0;
+                host.logActivity(
+                  job,
+                  `V3 · Trinh sát đoạn ${segment.id} vượt độ dài ChatGPT -> hạ danh sách tham chiếu đã biết xuống ${singleMaxKnownChars} ký tự và thử lại.`,
+                  'warning',
+                  segment,
+                );
+                continue;
+              }
+              break;
+            }
+            if (isFatalOrInfraWebError(job, scoutErr)) {
+              const outcome = await recoverWebInfrastructureFailure(host, job, segment, scoutErr, signal);
+              if (outcome === 'rotated' && singleAccountRotations < maxSingleRotations) {
+                singleAccountRotations += 1;
+                singleInfraRecoveries = 0;
+                scoutAttempts = Math.max(0, scoutAttempts - 1);
+                continue;
+              }
+              if (outcome === 'recovered' && singleInfraRecoveries < 2) {
+                singleInfraRecoveries += 1;
+                scoutAttempts = Math.max(0, scoutAttempts - 1);
+                continue;
+              }
+              throw scoutErr;
+            }
             if (isSafetyRefusalError(scoutErr)) {
               scoutSafetyRefused = true;
             }
             host.logActivity(
               job,
-              `V3 · Lượt 1 (Trinh sát) chưa nhận được JSON hợp lệ (thử lần ${scoutAttempts}/${maxScoutAttempts}): ${String(scoutErr)}`,
+              `V3 · Lượt 1 (Trinh sát) chưa nhận được JSON hợp lệ (thử lần ${scoutAttempts}/${maxScoutAttempts}): ${fullErrorMessage(scoutErr)}`,
               'warning',
               segment,
             );
@@ -989,15 +2179,16 @@ async function processBatch(
           // CƠ CHẾ TỰ PHỤC HỒI CHO NGUỒN NGOẠI TUYẾN HOẶC ĐÃ THỬ TẢI LẠI HẾT LƯỢT / RÁC ĐÃ ĐƯỢC LỌC:
           // Nếu không có URL để refetch HOẶC đã tải lại 2 lần mà nội dung nguồn web vẫn dính rác/câu kết phẩy:
           // Nếu nội dung truyện chính đã đủ dài (>= 300 ký tự) và AI xác nhận nội dung chính vẫn liền mạch hoặc đã lọc sạch rác ở đuôi:
-          const reasonStr = (integrity.reason || '').toLowerCase();
-          const isMainBodyCoherent = /liền mạch|nội dung chính|quảng cáo|loại bỏ|không lẫn truyện/i.test(reasonStr);
-          const isTrailingPunctuationOrDialogue = /(?:câu|lời)\s*thoại|(?:dấu|kết thúc|bỏ)\s*(?:phẩy|lửng|chấm lửng)|cắt ngang giữa/i.test(reasonStr);
-          const isPureAdOrWatermark = cleanSource.trim().length === 0
-            || /không chứa nội dung truyện|chỉ có lời quảng cáo|chỉ có quảng cáo|quảng cáo chia sẻ|đường dẫn website|toàn bộ là quảng cáo/i.test(reasonStr)
-            || /^(?:小说之家|如果您觉得|（\s*本书网址|https?:\/\/|www\.)/i.test(cleanSource.trim());
+          const singleCheck = classifyScoutIntegrity(
+            cleanSource,
+            integrity,
+            garbage.length,
+            isSubPart,
+            500,
+          );
           const refetchesExhausted = !chapters[0]?.urls?.length || refetches >= 2;
 
-          if (isPureAdOrWatermark) {
+          if (singleCheck.isPureAdOrWatermark) {
             host.logActivity(
               job,
               `V3 · Phân đoạn ${segment.id} chỉ chứa rác quảng cáo/watermark nguồn (${cleanSource.length} ký tự). Tự động bỏ qua an toàn để tiếp tục dịch truyện.`,
@@ -1011,10 +2202,8 @@ async function processBatch(
             continue;
           }
 
-          if (refetchesExhausted && cleanSource.length >= 300 && (isMainBodyCoherent || garbage.length > 0 || isTrailingPunctuationOrDialogue || cleanSource.length >= 500)) {
-            if (/[，,]\s*$/u.test(cleanSource.trimEnd())) {
-              cleanSource = cleanSource.trimEnd().replace(/[，,]\s*$/u, '。');
-            }
+          if (refetchesExhausted && singleCheck.status === 'ok') {
+            cleanSource = singleCheck.cleanSource;
             host.logActivity(
               job,
               `V3 · Phân đoạn ${segment.id} có cảnh báo (${integrityStatus}), nhưng nội dung chính dài ${cleanSource.length} ký tự vẫn liền mạch và đã được dọn rác/chuẩn hóa. Cho phép dịch tiếp an toàn.`,
@@ -1024,88 +2213,38 @@ async function processBatch(
             integrityStatus = 'ok';
           } else {
             // NGUYÊN TẮC BẢO VỆ TÍNH TOÀN VẸN:
-            // Nếu nguồn bị cụt hoặc lỗi mà không refetch được, TUYỆT ĐỐI KHÔNG chuyển sang dịch!
+            // Nếu nguồn bị cụt hoặc lẫn truyện khác (corrupted) mà không refetch được, TUYỆT ĐỐI KHÔNG chuyển sang dịch!
             throw new Error(`Phân đoạn ${segment.id} không toàn vẹn (${integrityStatus}): ${integrity.reason || 'Bị cắt cụt/mất trang'}. Vui lòng kiểm tra lại nguồn.`);
           }
         }
 
-        // 3. Nạp nhân vật mới vào bộ nhớ
-        const newCharacters = Array.isArray(scoutData.newCharacters) ? scoutData.newCharacters : [];
-        let newCount = 0;
-        for (const c of newCharacters as Array<{ source?: string; vi?: string; gender?: string; role?: string }>) {
-          if (!c.source || !c.vi || isGenericNameForm(c.source)) continue;
-          if (isNonEntityOrCommonWord(c.source, c.vi, c.role)) continue;
-          if (/[\u4e00-\u9fa5]/u.test(c.vi)) continue;
-          const exists = state.registry.characters.find((x) => x.source === c.source);
-          if (!exists) {
-            const id = 'C' + String(state.registry.characters.length + 1).padStart(5, '0');
-            state.registry.characters.push({
-              id,
-              source: c.source,
-              vi: c.vi,
-              kind: c.gender === 'animal' ? 'animal' : 'person',
-              gender: (c.gender as 'male' | 'female' | 'unknown') || 'unknown',
-              role: c.role || '',
-              forms: [{ id: 'F01', source: c.source, vi: c.vi, kind: 'name', evidence: [] }],
-            });
-            newCount++;
-          }
-        }
+        // 3. Nạp nhân vật, đổi họ, địa danh và quan hệ mới vào bộ nhớ từ Lượt 1
+        const singleChapterNum = parseSegmentChapterNumber(segment.id);
+        const { newCharCount: newCount, newLocCount, nameChangeCount } = applyScoutDiscoveriesToRegistry(
+          state,
+          scoutData,
+          [],
+          singleChapterNum,
+        );
         if (newCount > 0) {
           host.logActivity(job, `V3 · Ghi nhận ${newCount} nhân vật mới vào bộ nhớ từ Lượt 1.`, 'info', segment);
-        }
-
-        // 3b. Nạp địa danh mới vào bộ nhớ
-        const newLocations = Array.isArray(scoutData.locations) ? scoutData.locations : [];
-        let newLocCount = 0;
-        if (!state.registry.locations) state.registry.locations = [];
-        for (const loc of newLocations as Array<{ source?: string; vi?: string; type?: string }>) {
-          if (!loc.source || !loc.vi) continue;
-          if (/[\u4e00-\u9fa5]/u.test(loc.vi)) continue;
-          const s = loc.source.trim();
-          const v = loc.vi.trim();
-          if (s.length <= 1) continue;
-          const exists = state.registry.locations.find((x) => x.source === s);
-          if (!exists) {
-            const id = 'L' + String(state.registry.locations.length + 1).padStart(5, '0');
-            state.registry.locations.push({
-              id,
-              source: s,
-              vi: v,
-              type: loc.type || 'location',
-            });
-            newLocCount++;
-          }
         }
         if (newLocCount > 0) {
           host.logActivity(job, `V3 · Ghi nhận ${newLocCount} địa danh mới vào bộ nhớ từ Lượt 1.`, 'info', segment);
         }
-
-        // 4. Nạp quan hệ / gợi ý xưng hô
-        const relations = Array.isArray(scoutData.relations) ? scoutData.relations : [];
-        for (const r of relations as Array<{ charA?: string; charB?: string; relation?: string; suggestion?: string }>) {
-          if (!r.charA || !r.charB) continue;
-          const from = state.registry.characters.find((c) => c.source === r.charA || c.vi === r.charA);
-          const to = state.registry.characters.find((c) => c.source === r.charB || c.vi === r.charB);
-          if (from && to && from.id !== to.id) {
-            const existingRel = state.registry.relations.find((x) => x.fromId === from.id && x.toId === to.id);
-            if (!existingRel) {
-              state.registry.relations.push({
-                fromId: from.id,
-                toId: to.id,
-                fact: r.relation || '',
-                evidence: [],
-                samples: r.suggestion
-                  ? [{ speakerId: from.id, listenerId: to.id, self: '', call: '', scene: r.suggestion }]
-                  : [],
-              });
-            }
-          }
+        if (nameChangeCount > 0) {
+          host.logActivity(job, `V3 · Cập nhật ${nameChangeCount} mốc đổi tên/đổi họ nhân vật theo chương.`, 'info', segment);
         }
+
+        const singleSceneSummary = typeof scoutData.sceneSummary === 'string' ? scoutData.sceneSummary.trim() : undefined;
+        const singleSceneRaw = typeof scoutData.sceneState === 'string' ? scoutData.sceneState.toLowerCase().trim() : '';
+        const singleSceneState = singleSceneRaw === 'tense' || singleSceneRaw === 'hostile' ? 'tense' : 'normal';
 
         prepared = {
           cleanSource,
           scoutDone: true,
+          ...(singleSceneSummary ? { sceneSummary: singleSceneSummary } : {}),
+          sceneState: singleSceneState,
         };
         segment.preparedV3 = prepared;
         segment.sourceText = cleanSource;
@@ -1128,7 +2267,17 @@ async function processBatch(
     let maximum = normalMaximum;
     let previousError = '';
     let lastFailureWasSafetyRefusal = false;
+    let lastFailureWasInfraError = false;
     let safetyRefusalCount = 0;
+    let infraRecoveryBudgetUsed = 0;
+    let accountRotationBudgetUsed = 0;
+    const maxTranslationRotations = await maxV3AccountRotations(host, job);
+    const isChatGptWeb = job.executionMode !== 'api' && (job.aiProvider || job.provider || 'chatgpt') === 'chatgpt';
+    const CHATGPT_WEB_TARGET_MAX_CHARS = 11_500;
+    const OWNERSHIP_METADATA_RESERVE_CHARS = 140;
+    let dynamicWebMaxChars: number | undefined = isChatGptWeb ? CHATGPT_WEB_TARGET_MAX_CHARS : undefined;
+    let tooLongRecoveryCount = 0;
+    let forceSplitOnTooLong = false;
 
     while (segment.attempts < maximum) {
       if (signal.aborted) return false;
@@ -1136,37 +2285,90 @@ async function processBatch(
       segment.status = 'streaming';
       state.stage = 'translation';
 
+      const currentChapter = parseSegmentChapterNumber(segment.id);
+
       // Tạo StoryBible từ registry để khóa tên vào khung và gợi ý xưng hô
-      const charEntities = state.registry.characters
-        .filter((c) => !isNonEntityOrCommonWord(c.source, c.vi, c.role) && !/[\u4e00-\u9fa5]/u.test(c.vi))
-        .flatMap((c) => {
-          const list: Array<any> = [{
-            id: c.id,
-            category: 'character',
-            zh: c.source,
-            vi: c.vi,
-            aliases: c.forms.filter((f) => f.source !== c.source).map((f) => ({ zh: f.source })),
-            gender: c.gender === 'male' ? 'male' : c.gender === 'female' ? 'female' : 'unknown',
-            role: c.role,
-            status: 'active',
-          }];
-          const viParts = c.vi.trim().split(/\s+/);
-          if (c.source.length === 3 && viParts.length === 3 && c.kind !== 'animal') {
-            const shortZh = c.source.slice(1);
-            const shortVi = viParts.slice(1).join(' ');
-            list.push({
-              id: c.id + '-given',
-              category: 'character',
-              zh: shortZh,
-              vi: shortVi,
-              aliases: [],
-              gender: c.gender === 'male' ? 'male' : c.gender === 'female' ? 'female' : 'unknown',
-              role: c.role,
-              status: 'active',
+      const validCharacters = state.registry.characters.filter(
+        (c) => !isAiChapterScoutRejectedCharacter(c.source, c.vi, c.role) && !/[\u4e00-\u9fa5]/u.test(c.vi),
+      );
+
+      // Resolve primary form active for currentChapter (handles mid-story surname/name changes)
+      const resolvedPrimaryByCharId = new Map<string, { zh: string; vi: string }>();
+      const occupiedShortNorms = new Map<string, Set<string>>();
+      const addOccupied = (norm: string, charId: string) => {
+        if (!norm) return;
+        const set = occupiedShortNorms.get(norm) ?? new Set<string>();
+        set.add(charId);
+        occupiedShortNorms.set(norm, set);
+      };
+
+      for (const c of validCharacters) {
+        const activeNameForm =
+          currentChapter !== undefined
+            ? c.forms.find((f) => f.kind === 'name' && isChapterInRange(currentChapter, f.validFrom, f.validTo))
+            : undefined;
+        const primaryZh = activeNameForm?.source || c.source;
+        const primaryVi = activeNameForm?.vi || c.vi;
+        resolvedPrimaryByCharId.set(c.id, { zh: primaryZh, vi: primaryVi });
+
+        addOccupied(normalizeChineseNameForMatching(primaryZh), c.id);
+        for (const f of c.forms) {
+          addOccupied(normalizeChineseNameForMatching(f.source), c.id);
+        }
+        const autoAlias = c.kind !== 'animal' ? deriveAutoShortNameAlias(primaryZh, primaryVi) : null;
+        if (autoAlias) {
+          addOccupied(normalizeChineseNameForMatching(autoAlias.shortZh), c.id);
+        }
+      }
+
+      const charEntities = validCharacters.map((c) => {
+        const primary = resolvedPrimaryByCharId.get(c.id) || { zh: c.source, vi: c.vi };
+        const aliases: EntityAlias[] = [];
+        const seenAliasNorms = new Set<string>([normalizeChineseNameForMatching(primary.zh)]);
+
+        for (const f of c.forms) {
+          const normF = normalizeChineseNameForMatching(f.source);
+          if (!normF || seenAliasNorms.has(normF)) continue;
+          seenAliasNorms.add(normF);
+          aliases.push({
+            zh: f.source,
+            viDisplay: f.vi && f.vi !== primary.vi ? f.vi : undefined,
+            parentVi: primary.vi,
+            validFrom: f.validFrom,
+            validTo: f.validTo,
+          });
+        }
+
+        const autoAlias = c.kind !== 'animal' ? deriveAutoShortNameAlias(primary.zh, primary.vi) : null;
+        if (autoAlias) {
+          const normShort = normalizeChineseNameForMatching(autoAlias.shortZh);
+          const owners = occupiedShortNorms.get(normShort);
+          if (!seenAliasNorms.has(normShort) && (!owners || owners.size <= 1)) {
+            seenAliasNorms.add(normShort);
+            aliases.push({
+              zh: autoAlias.shortZh,
+              viDisplay: autoAlias.shortVi,
+              parentVi: primary.vi,
             });
           }
-          return list;
-        });
+        }
+
+        return {
+          id: c.id,
+          category: 'character' as const,
+          zh: primary.zh,
+          vi: primary.vi,
+          aliases,
+          gender: (c.gender === 'male' ? 'male' : c.gender === 'female' ? 'female' : 'unknown') as
+            | 'male'
+            | 'female'
+            | 'unknown',
+          role: c.role,
+          firstChapter: c.firstChapter,
+          lastChapter: c.lastChapter,
+          status: 'active' as const,
+        };
+      });
 
       const locEntities = (state.registry.locations || [])
         .filter((l) => Boolean(l.source && l.vi) && !/[\u4e00-\u9fa5]/u.test(l.vi))
@@ -1175,7 +2377,7 @@ async function processBatch(
           category: 'location' as const,
           zh: l.source,
           vi: l.vi,
-          aliases: [] as { zh: string }[],
+          aliases: [] as EntityAlias[],
           gender: 'unknown' as const,
           status: 'active' as const,
         }));
@@ -1184,17 +2386,24 @@ async function processBatch(
         schemaVersion: 2,
         profileId: job.promptMode || 'period',
         entities: [...charEntities, ...locEntities],
-        relations: state.registry.relations.map((r) => ({
-          id: `${r.fromId}-${r.toId}`,
-          from: r.fromId,
-          to: r.toId,
-          type: r.fact,
-          samples: r.samples.map((s) => `${s.self} - ${s.call}`),
-          address: {
-            aToB: { self: r.samples[0]?.self || '', call: r.samples[0]?.call || '' },
-            bToA: { self: '', call: '' },
-          },
-        })),
+        relations: state.registry.relations.map((r) => {
+          const aToBSample =
+            r.samples.find((s) => s.speakerId === r.fromId && s.listenerId === r.toId) || r.samples[0];
+          const bToASample = r.samples.find((s) => s.speakerId === r.toId && s.listenerId === r.fromId);
+          return {
+            id: `${r.fromId}-${r.toId}`,
+            from: r.fromId,
+            to: r.toId,
+            type: r.fact,
+            validFrom: r.validFrom,
+            validTo: r.validTo,
+            samples: r.samples.map((s) => `${s.self} - ${s.call}`),
+            address: {
+              aToB: { self: aToBSample?.self || '', call: aToBSample?.call || '' },
+              bToA: { self: bToASample?.self || '', call: bToASample?.call || '' },
+            },
+          };
+        }),
         timeline: [],
         pending: [],
         updatedAt: new Date().toISOString(),
@@ -1207,41 +2416,137 @@ async function processBatch(
       const minimalSafetyContext = safetyRefusalCount >= 2;
       const halvesForSafety = safetyRefusalCount >= 3 ? splitSourceIntoBalancedHalves(cleanSource) : null;
 
-      const compiled = compileStoryBiblePrompt({
-        segmentId: segment.id,
-        segmentIndex: segment.index,
-        totalSegments: job.segments.length,
-        sourceText: cleanSource,
-        bible,
-        genreProfile,
-        sceneState: 'normal',
-        executionMode: job.executionMode === 'api' ? 'api' : 'web',
-        aiProvider: job.aiProvider || job.provider || 'chatgpt',
-        customPrompt: job.customPrompt || job.resolvedPrompt,
-        skipEntityExtraction: true, // KHÔNG BẮT AI TRẢ VỀ <THUC_THE_MOI> Ở LƯỢT 2!
-        omitEntityRoles,
-        minimalSafetyContext,
-      });
+      // Continuity context from immediately preceding segment + user custom prompt separation
+      const prevSegment = segment.index > 0 ? job.segments[segment.index - 1] : undefined;
+      const prevPrepared = prevSegment?.preparedV3 as
+        | { sceneSummary?: string; sceneState?: 'normal' | 'tense' | 'hostile' }
+        | undefined;
+      const previousSummary = prevPrepared?.sceneSummary;
+      const rawPrevTranslation =
+        prevSegment?.status === 'completed' && prevSegment.translatedText ? prevSegment.translatedText.trim() : '';
+      const previousSegmentTailVi =
+        rawPrevTranslation.length > 260
+          ? rawPrevTranslation.slice(-260).replace(/^\S*\s+/u, '')
+          : rawPrevTranslation || undefined;
+      const activeSceneState =
+        prepared?.sceneState === 'tense' || prepared?.sceneState === 'hostile' ? prepared.sceneState : 'normal';
+      const userCustomPrompt = job.customPrompt?.trim() ? job.customPrompt : undefined;
 
-      let promptToSend = compiled.fullPrompt;
-      if (segment.attempts > 1 && previousError && !lastFailureWasSafetyRefusal) {
-        const warningBlock = `[CẢNH BÁO QUAN TRỌNG KHI DỊCH LẠI - LẦN THỬ ${segment.attempts}/${maximum}]:\nLần dịch trước của bạn chưa hợp lệ do lỗi: ${previousError}.\nYÊU CẦU BẮT BUỘC:\n- Dịch 100% sang tiếng Việt tự nhiên thuần Việt, tuyệt đối KHÔNG để sót bất kỳ chữ Hán nào.\n- Giữ đúng cấu trúc các thẻ <BAN_DICH> và tiêu đề chương, tuyệt đối không lặp lại lỗi trên!\n`;
-        promptToSend = compiled.fullPrompt.replace(/### KHỐI A:/u, `${warningBlock}\n### KHỐI A:`);
-        if (promptToSend === compiled.fullPrompt) {
-          promptToSend = `${warningBlock}\n\n${compiled.fullPrompt}`;
+      const surnameRulesText = buildSurnameRulesText(validCharacters, cleanSource);
+
+      const decoratePrompt = (rawPrompt: string): string => {
+        let out = rawPrompt;
+        if (segment.attempts > 1 && previousError && !lastFailureWasSafetyRefusal && !lastFailureWasInfraError) {
+          const warningBlock = `[CẢNH BÁO QUAN TRỌNG KHI DỊCH LẠI - LẦN THỬ ${segment.attempts}/${maximum}]:\nLần dịch trước của bạn chưa hợp lệ do lỗi: ${previousError}.\nYÊU CẦU BẮT BUỘC:\n- Dịch 100% sang tiếng Việt tự nhiên thuần Việt, tuyệt đối KHÔNG để sót bất kỳ chữ Hán nào.\n- Giữ đúng cấu trúc các thẻ <BAN_DICH> và tiêu đề chương, tuyệt đối không lặp lại lỗi trên!\n`;
+          out = rawPrompt.replace(/### KHỐI A:/u, `${warningBlock}\n### KHỐI A:`);
+          if (out === rawPrompt) {
+            out = `${warningBlock}\n\n${rawPrompt}`;
+          }
+        }
+        if (useSafetyContext) {
+          out = `${SAFETY_TRANSLATION_CONTEXT_PROMPT}\n\n---\n${out}`;
+        }
+        return out;
+      };
+
+      const compileTranslationTurn = (
+        targetSegmentId: string,
+        sourceSlice: string,
+        summaryForTurn?: string,
+        tailViForTurn?: string,
+      ) => {
+        const buildForCompactFlag = (compactTurn: boolean) =>
+          compileStoryBiblePrompt({
+            segmentId: targetSegmentId,
+            segmentIndex: segment.index,
+            totalSegments: job.segments.length,
+            sourceText: sourceSlice,
+            bible,
+            genreProfile,
+            currentChapter,
+            sceneState: activeSceneState,
+            previousSummary: summaryForTurn,
+            previousSegmentTailVi: tailViForTurn,
+            executionMode: job.executionMode === 'api' ? 'api' : 'web',
+            aiProvider: job.aiProvider || job.provider || 'chatgpt',
+            customPrompt: userCustomPrompt,
+            maxCharacters: dynamicWebMaxChars,
+            compactContinuationTurn: compactTurn,
+            skipEntityExtraction: true, // KHÔNG BẮT AI TRẢ VỀ <THUC_THE_MOI> Ở LƯỢT 2!
+            omitEntityRoles,
+            minimalSafetyContext,
+            surnameRulesText,
+          });
+
+        const canCompactCandidate =
+          isChatGptWeb &&
+          !useSafetyContext &&
+          !forceSplitOnTooLong &&
+          segment.attempts === 1 &&
+          canReuseChatGptWebChat(job, 'translation');
+
+        let compiledResult = buildForCompactFlag(canCompactCandidate);
+        let decoratedPrompt = decoratePrompt(compiledResult.fullPrompt);
+        const estReply = estimateTranslationReplyBudget(sourceSlice);
+        let projectedNext = {
+          chars: decoratedPrompt.length + estReply.chars,
+          tokens: estimateChatGptWebTokens(decoratedPrompt) + estReply.tokens,
+        };
+
+        // Nếu cộng dồn lượt dịch này sẽ chạm trần thật của đoạn chat -> biên dịch lại đầy đủ Khối A để send() mở chat mới sạch.
+        if (canCompactCandidate && !canReuseChatGptWebChat(job, 'translation', projectedNext)) {
+          compiledResult = buildForCompactFlag(false);
+          decoratedPrompt = decoratePrompt(compiledResult.fullPrompt);
+          projectedNext = {
+            chars: decoratedPrompt.length + estReply.chars,
+            tokens: estimateChatGptWebTokens(decoratedPrompt) + estReply.tokens,
+          };
+        }
+
+        return { compiled: compiledResult, prompt: decoratedPrompt, projectedNext };
+      };
+
+      const initialTurn = compileTranslationTurn(segment.id, cleanSource, previousSummary, previousSegmentTailVi);
+      const compiled = initialTurn.compiled;
+      const promptToSend = initialTurn.prompt;
+      const reserveChars = isChatGptWeb ? OWNERSHIP_METADATA_RESERVE_CHARS : 0;
+      const extraDecoratorOverhead = Math.max(0, promptToSend.length - compiled.fullPrompt.length) + reserveChars;
+      const projectedWireLength = promptToSend.length + reserveChars;
+      const activeMaxTotal = dynamicWebMaxChars ?? compiled.maxCharacters;
+      const needsSourceBudgetSplit =
+        !halvesForSafety &&
+        cleanSource.length > 260 &&
+        (compiled.exceedsBudget || projectedWireLength > activeMaxTotal || forceSplitOnTooLong);
+
+      let initialChunkTarget = cleanSource.length;
+      if (needsSourceBudgetSplit) {
+        const availRaw = Math.floor(
+          Math.max(
+            180,
+            (activeMaxTotal - compiled.overheadChars - extraDecoratorOverhead) /
+              Math.max(1.25, compiled.lockedExpansionRatio),
+          ),
+        );
+        initialChunkTarget = Math.min(cleanSource.length, Math.max(220, Math.floor(availRaw * 0.85)));
+        if (forceSplitOnTooLong && initialChunkTarget >= cleanSource.length) {
+          initialChunkTarget = Math.max(200, Math.floor(cleanSource.length * 0.52));
         }
       }
-      if (useSafetyContext) {
-        promptToSend = `${SAFETY_TRANSLATION_CONTEXT_PROMPT}\n\n---\n${promptToSend}`;
-      }
+      const budgetParts = needsSourceBudgetSplit
+        ? splitSourceTextSmaller(segment.id, currentChapter || 1, cleanSource, initialChunkTarget)
+        : [];
+      const useBudgetParts = budgetParts.length > 1;
+      const presentEntityHints = compiled.presentEntities.map((e) => ({ source: e.zh, vi: e.vi }));
 
       host.logActivity(
         job,
         halvesForSafety
           ? `V3 · Lượt 2/2 (Phục hồi an toàn mức 3 - tách đôi đoạn ${segment.index + 1}/${job.segments.length}): lần ${segment.attempts}/${maximum}.`
-          : useSafetyContext
-            ? `V3 · Lượt 2/2 (Phục hồi an toàn mức ${minimalSafetyContext ? 2 : 1}): Dịch ${segment.index + 1}/${job.segments.length} (đã khóa ${compiled.presentEntities.length} tên trong khung); lần ${segment.attempts}/${maximum}.`
-            : `V3 · Lượt 2/2: Dịch ${segment.index + 1}/${job.segments.length} (đã khóa ${compiled.presentEntities.length} tên trong khung, xưng hô gợi ý linh hoạt); lần ${segment.attempts}/${maximum}.`,
+          : useBudgetParts
+            ? `V3 · Lượt 2/2 (Giữ nguyên 100% prompt gốc - chia nguồn thành ${budgetParts.length} mảnh nhỏ hơn đoạn ${segment.index + 1}/${job.segments.length}): lần ${segment.attempts}/${maximum}.`
+            : useSafetyContext
+              ? `V3 · Lượt 2/2 (Phục hồi an toàn mức ${minimalSafetyContext ? 2 : 1}): Dịch ${segment.index + 1}/${job.segments.length} (đã khóa ${compiled.presentEntities.length} tên trong khung); lần ${segment.attempts}/${maximum}.`
+              : `V3 · Lượt 2/2: Dịch ${segment.index + 1}/${job.segments.length} (đã khóa ${compiled.presentEntities.length} tên trong khung, xưng hô gợi ý linh hoạt); lần ${segment.attempts}/${maximum}.`,
         'info',
         segment,
       );
@@ -1261,24 +2566,105 @@ async function processBatch(
               sourceText: partSource,
               bible,
               genreProfile,
+              currentChapter,
               sceneState: 'normal',
               executionMode: job.executionMode === 'api' ? 'api' : 'web',
               aiProvider: job.aiProvider || job.provider || 'chatgpt',
-              customPrompt: job.customPrompt || job.resolvedPrompt,
+              customPrompt: userCustomPrompt,
+              maxCharacters: dynamicWebMaxChars,
               skipEntityExtraction: true,
               omitEntityRoles: true,
               minimalSafetyContext: true,
+              surnameRulesText,
             });
             const partPrompt = `${SAFETY_TRANSLATION_CONTEXT_PROMPT}\n\n---\n${partCompiled.fullPrompt}`;
-            const partResponse = await send(host, job, partPrompt, signal, false);
+            const partResponse = await send(host, job, partPrompt, signal, false, false, {
+              forceFreshChat: true,
+              webChatRole: 'translation',
+            });
             if (isSafetyRefusalResponse(partResponse)) {
               throw new ChatGptSafetyRefusalError(`ChatGPT từ chối vì lý do an toàn: "${partResponse.slice(0, 200)}"`);
             }
             translatedHalves.push(sanitizeTranslationResponse(partSource, partResponse).trim());
           }
           translated = translatedHalves.filter(Boolean).join('\n\n');
+        } else if (useBudgetParts) {
+          const translatedParts: string[] = [];
+          let rollingTailVi = previousSegmentTailVi;
+          const partQueue = [...budgetParts];
+          let sentPartSeq = 0;
+          while (partQueue.length > 0) {
+            if (signal.aborted) return false;
+            const part = partQueue.shift()!;
+            const candidateSeq = sentPartSeq + 1;
+            const partTurn = compileTranslationTurn(
+              `${segment.id}-B${candidateSeq}`,
+              part.text,
+              sentPartSeq === 0 ? previousSummary : undefined,
+              rollingTailVi,
+            );
+            const partPrompt = partTurn.prompt;
+            const partWireLength = partPrompt.length + reserveChars;
+            if (isChatGptWeb && partWireLength > activeMaxTotal && part.text.length > 260) {
+              const subParts = splitSourceTextSmaller(
+                part.id,
+                currentChapter || 1,
+                part.text,
+                Math.max(180, Math.floor(part.text.length * 0.5)),
+              );
+              if (subParts.length > 1) {
+                partQueue.unshift(...subParts);
+                continue;
+              }
+            }
+            sentPartSeq += 1;
+            const partResponse = await send(host, job, partPrompt, signal, false, false, {
+              forceFreshChat: useSafetyContext || forceSplitOnTooLong || segment.attempts > 1,
+              webChatRole: 'translation',
+              projectedNext: partTurn.projectedNext,
+            });
+            if (isSafetyRefusalResponse(partResponse)) {
+              throw new ChatGptSafetyRefusalError(`ChatGPT từ chối vì lý do an toàn: "${partResponse.slice(0, 200)}"`);
+            }
+            let cleanPart = sanitizeTranslationResponse(part.text, partResponse).trim();
+            const partSourceHeaders = chapterHeaderNumbers(part.text);
+            const partTranslatedHeaders = chapterHeaderNumbers(cleanPart);
+            if (partSourceHeaders.length === 1 && partTranslatedHeaders.length === 0) {
+              const headerRepair = await repairMissingLeadingChapterHeader(
+                host,
+                job,
+                segment,
+                part.text,
+                cleanPart,
+                presentEntityHints,
+                signal,
+                useSafetyContext,
+              );
+              if (!headerRepair.ok) {
+                throw Error(
+                  `chapter_structure: Thiếu tiêu đề Chương ${partSourceHeaders[0]} ở mảnh mở đầu (${headerRepair.reason})`,
+                );
+              }
+              cleanPart = headerRepair.repairedText;
+            } else if (partSourceHeaders.length === 0 && partTranslatedHeaders.length > 0) {
+              throw Error(
+                `chapter_structure: Mảnh tiếp diễn tự ý chèn thêm tiêu đề chương (${partTranslatedHeaders.join(', ')}).`,
+              );
+            }
+            translatedParts.push(cleanPart);
+            if (cleanPart.length > 0) {
+              rollingTailVi = cleanPart.length > 260
+                ? cleanPart.slice(-260).replace(/^\S*\s+/u, '')
+                : cleanPart;
+            }
+          }
+          translated = translatedParts.filter(Boolean).join('\n\n');
         } else {
-          const response = await send(host, job, promptToSend, signal, false);
+          const response = await send(host, job, promptToSend, signal, false, false, {
+            forceFreshChat: useSafetyContext || forceSplitOnTooLong || segment.attempts > 1,
+            webChatRole: 'translation',
+            projectedNext: initialTurn.projectedNext,
+          });
           if (isSafetyRefusalResponse(response)) {
             throw new ChatGptSafetyRefusalError(`ChatGPT từ chối vì lý do an toàn: "${response.slice(0, 200)}"`);
           }
@@ -1288,12 +2674,112 @@ async function processBatch(
         segment.status = 'validating';
         state.stage = 'validation';
 
-        // Ép sửa nếu AI tự ý đổi họ nhân vật đã khóa (ví dụ Quách Quốc Xương -> Tống Quốc Xương) hoặc trôi tên tiếng Anh
-        translated = enforceLockedEntities(translated, compiled.presentEntities, state.registry.characters);
+        // Ép sửa nếu AI tự ý đổi họ nhân vật đã khóa (ví dụ Quách Quốc Xương -> Tống Quốc Xương, hoặc họ cũ đã đổi) hoặc trôi tên tiếng Anh
+        const activeRegistryNames = validCharacters.map((c) => {
+          const p = resolvedPrimaryByCharId.get(c.id);
+          return { source: p?.zh || c.source, vi: p?.vi || c.vi };
+        });
+        translated = enforceLockedEntities(translated, compiled.presentEntities, activeRegistryNames);
         translated = unlockNamesInTranslation(translated);
         translated = normalizeVietnamesePunctuation(translated);
 
+        // === HẬU KIỂM LỆCH GIỚI TÍNH / XƯNG HÔ (VD: Nhân vật Nữ bị gọi "thầy") ===
+        let genderConflicts = findGenderTitleMismatches(translated, compiled.presentEntities);
+        if (genderConflicts.length > 0) {
+          const seenGenderRanges = new Set<string>();
+          const genderTargets: LocalizedHanTarget[] = [];
+          for (const conflict of genderConflicts) {
+            const target = sentenceContainingOffset(translated, conflict.start);
+            const rangeKey = `${target.start}:${target.end}`;
+            if (seenGenderRanges.has(rangeKey)) continue;
+            seenGenderRanges.add(rangeKey);
+            genderTargets.push({
+              ...target,
+              targetId: `${segment.id}-gender-${target.start}-${target.end}`,
+            });
+          }
+
+          if (genderTargets.length > 0 && genderTargets.length <= 15) {
+            const conflictsSummary = Array.from(
+              new Set(
+                genderConflicts.map(
+                  (c) =>
+                    `- ${c.entityVi} (${c.entityZh}) -> Giới tính đã khóa: ${c.expectedGender === 'female' ? 'Nữ' : 'Nam'}${c.role ? ` | Vai: ${c.role}` : ''} | Cụm nghi lệch: "${c.conflictText}"`,
+                ),
+              ),
+            ).join('\n');
+
+            for (let gAttempt = 1; gAttempt <= 2 && genderConflicts.length > 0; gAttempt++) {
+              if (signal.aborted) return false;
+              host.logActivity(
+                job,
+                `V3 · Phát hiện ${genderConflicts.length} cụm xưng hô lệch giới tính đã khóa: gửi AI đối chiếu nguyên văn & sửa cục bộ (lần ${gAttempt}/2)...`,
+                'warning',
+                segment,
+              );
+              await host.checkpoint(job);
+
+              const genderPrompt = buildLocalizedGenderRepairPrompt({
+                basePrompt: `[TDT_V3_TRANSLATION]\n${job.customPrompt || job.resolvedPrompt}`,
+                targets: genderTargets.map((t) => ({ targetId: t.targetId, sentence: t.text })),
+                conflictsSummary,
+                sourceExcerpt: cleanSource,
+                attempt: gAttempt,
+              });
+              try {
+                const genderResp = await send(host, job, genderPrompt, signal, false, false, {
+                  forceFreshChat: true,
+                });
+                if (isSafetyRefusalResponse(genderResp)) {
+                  throw new ChatGptSafetyRefusalError(`AI từ chối đối chiếu giới tính vì lý do an toàn: "${genderResp.slice(0, 160)}"`);
+                }
+                const parsedGender = localizedRepairBatchResponseError(genderResp, genderTargets);
+                if (!parsedGender.error && parsedGender.replacements && parsedGender.replacements.size > 0) {
+                  translated = replaceLocalizedTargets(translated, genderTargets, parsedGender.replacements);
+                  translated = normalizeVietnameseCapitalization(translated);
+                  translated = normalizeVietnamesePunctuation(translated);
+                  genderConflicts = findGenderTitleMismatches(translated, compiled.presentEntities);
+                }
+              } catch (gErr) {
+                if (signal.aborted) return false;
+                if (isFatalOrInfraWebError(job, gErr)) throw gErr;
+                host.logActivity(job, `V3 · Lần đối chiếu giới tính ${gAttempt} chưa đạt: ${fullErrorMessage(gErr)}`, 'warning', segment);
+              }
+            }
+          }
+
+          if (genderConflicts.length > 0) {
+            const firstConflict = genderConflicts[0]!;
+            throw Error(
+              `[CẢNH BÁO GIỚI TÍNH] Lệch danh xưng với giới tính đã khóa: "${firstConflict.conflictText}" (${firstConflict.entityVi} là ${firstConflict.expectedGender === 'female' ? 'Nữ' : 'Nam'}).`,
+            );
+          }
+        }
+
         let validation = validateTranslation(cleanSource, translated, job.settings.validation);
+
+        // === SỬA CỤC BỘ TIÊU ĐỀ CHƯƠNG BỊ RƠI (CHỈ KHI ĐỐI CHIẾU ĐỦ NỘI DUNG MỞ ĐẦU) ===
+        if (
+          !validation.valid &&
+          validation.issues.some((i) => i.code === 'chapter_structure') &&
+          chapterHeaderNumbers(cleanSource).length === 1 &&
+          chapterHeaderNumbers(translated).length === 0
+        ) {
+          const headerRepair = await repairMissingLeadingChapterHeader(
+            host,
+            job,
+            segment,
+            cleanSource,
+            translated,
+            presentEntityHints,
+            signal,
+            useSafetyContext,
+          );
+          if (headerRepair.ok) {
+            translated = normalizeVietnamesePunctuation(headerRepair.repairedText);
+            validation = validateTranslation(cleanSource, translated, job.settings.validation);
+          }
+        }
 
         // === ƯU TIÊN 1: SỬA CỤC BỘ CÁC CÂU SÓT CHỮ HÁN (LOCALIZED REPAIR) ===
         if (!validation.valid && isLocalizedHanOnly(validation)) {
@@ -1318,7 +2804,8 @@ async function processBatch(
             }
           } else {
             const targets = localizedHanTargets(translated, validation, segment.id);
-            if (targets && targets.length > 0 && targets.length <= 15) {
+            const maxLocalRepairTargets = (job.aiProvider || job.provider) === 'qwen' ? 25 : 15;
+            if (targets && targets.length > 0 && targets.length <= maxLocalRepairTargets) {
               let localAttempt = 0;
               const maxLocalAttempts = 3;
               let localSafetyRefused = useSafetyContext;
@@ -1345,7 +2832,11 @@ async function processBatch(
                   : rawRepairPrompt;
 
                 try {
-                  const repairResponse = await send(host, job, repairPrompt, signal, false);
+                  const useReasoningRepair =
+                    (job.aiProvider === 'chatgpt' || job.aiProvider === 'qwen') && job.executionMode !== 'api';
+                  const repairResponse = await send(host, job, repairPrompt, signal, false, useReasoningRepair, {
+                    forceFreshChat: true,
+                  });
                   if (isSafetyRefusalResponse(repairResponse)) {
                     throw new ChatGptSafetyRefusalError(`AI từ chối sửa chữ Hán vì lý do an toàn: "${repairResponse.slice(0, 160)}"`);
                   }
@@ -1365,12 +2856,13 @@ async function processBatch(
                   }
                 } catch (repairErr) {
                   if (signal.aborted) return false;
+                  if (isFatalOrInfraWebError(job, repairErr)) throw repairErr;
                   if (isSafetyRefusalError(repairErr)) {
                     localSafetyRefused = true;
                   }
                   host.logActivity(
                     job,
-                    `V3 · Lần sửa cục bộ ${localAttempt} chưa đạt: ${String(repairErr)}`,
+                    `V3 · Lần sửa cục bộ ${localAttempt} chưa đạt: ${fullErrorMessage(repairErr)}`,
                     'warning',
                     segment,
                   );
@@ -1381,7 +2873,11 @@ async function processBatch(
         }
 
         if (!validation.valid) {
-          throw Error(validation.issues.map((i) => `${i.code}: ${i.message}`).join('; '));
+          throw Error(
+            validation.issues
+              .map((i) => `${i.code}: ${i.message}${i.sample ? ` (${i.sample})` : ''}`)
+              .join('; '),
+          );
         }
 
         segment.translatedText = translated;
@@ -1423,10 +2919,11 @@ async function processBatch(
         return await host.completeSegment(job, segment, signal);
       } catch (error) {
         if (signal.aborted) return false;
-        const errMsg = error instanceof Error ? error.message : String(error);
+        const errMsg = fullErrorMessage(error);
         if (isSafetyRefusalError(error)) {
           safetyRefusalCount++;
           lastFailureWasSafetyRefusal = true;
+          lastFailureWasInfraError = false;
           maximum = Math.max(maximum, SAFETY_REFUSAL_MAXIMUM_ATTEMPTS);
           previousError = errMsg;
           segment.error = errMsg;
@@ -1440,20 +2937,82 @@ async function processBatch(
           await host.checkpoint(job);
           continue;
         }
+        if (isMessageTooLongError(error) && tooLongRecoveryCount < 2) {
+          tooLongRecoveryCount += 1;
+          const currentCap = dynamicWebMaxChars ?? compiled.maxCharacters;
+          const nextCap = Math.max(4_800, Math.floor(currentCap * 0.78));
+          dynamicWebMaxChars = nextCap;
+          forceSplitOnTooLong = true;
+          lastFailureWasInfraError = true;
+          lastFailureWasSafetyRefusal = false;
+          previousError = errMsg;
+          segment.error = errMsg;
+          if (segment.attempts >= maximum) {
+            maximum = Math.min(normalMaximum + 3, segment.attempts + 1);
+          }
+          job.conversationInitialized = false;
+          job.conversationHasBasePrompt = false;
+          segment.status = 'retrying';
+          host.logActivity(
+            job,
+            `V3 · ChatGPT báo tin nhắn quá dài -> giữ nguyên 100% prompt gốc, tự hạ ngưỡng gửi xuống ~${nextCap} ký tự và chia nhỏ thêm văn bản nguồn (${tooLongRecoveryCount}/2).`,
+            'warning',
+            segment,
+          );
+          await host.checkpoint(job);
+          continue;
+        }
+        if (isFatalOrInfraWebError(job, error)) {
+          segment.error = errMsg;
+          const recoveryOutcome = await recoverWebInfrastructureFailure(host, job, segment, error, signal);
+          if (recoveryOutcome === 'rotated' && accountRotationBudgetUsed < maxTranslationRotations) {
+            accountRotationBudgetUsed += 1;
+            lastFailureWasInfraError = true;
+            lastFailureWasSafetyRefusal = false;
+            previousError = errMsg;
+            if (segment.attempts >= maximum) {
+              maximum = Math.min(normalMaximum + 3, segment.attempts + 1);
+            }
+            segment.status = 'retrying';
+            await host.checkpoint(job);
+            continue;
+          }
+          if (recoveryOutcome === 'recovered' && infraRecoveryBudgetUsed < 2) {
+            infraRecoveryBudgetUsed += 1;
+            lastFailureWasInfraError = true;
+            lastFailureWasSafetyRefusal = false;
+            previousError = errMsg;
+            if (segment.attempts >= maximum) {
+              maximum = Math.min(normalMaximum + 3, segment.attempts + 1);
+            }
+            segment.status = 'retrying';
+            await host.checkpoint(job);
+            continue;
+          }
+          throw error;
+        }
         lastFailureWasSafetyRefusal = false;
-        previousError = String(error);
-        segment.error = String(error);
+        lastFailureWasInfraError = false;
+        previousError = errMsg;
+        segment.error = errMsg;
         segment.status = 'retrying';
-        host.logActivity(job, `V3 · Lượt 2 chưa hợp lệ: ${String(error)}`, 'warning', segment);
+        host.logActivity(job, `V3 · Lượt 2 chưa hợp lệ: ${errMsg}`, 'warning', segment);
         await host.checkpoint(job);
-        if (/HTTP (?:429|503)|hạn mức|quota|UNAVAILABLE/iu.test(String(error))) break;
+        if (/HTTP (?:429|503)|hạn mức|quota|UNAVAILABLE/iu.test(errMsg)) break;
       }
     }
     throw Error(segment.error || 'Đã dùng hết lượt thử dịch hợp lệ.');
   } catch (error) {
     if (signal.aborted) return false;
-    segment.error = String(error);
+    segment.error = fullErrorMessage(error);
     state.stage = 'failed';
+    const isDeepSeek = (job.aiProvider || job.provider) === 'deepseek';
+    if (isDeepSeek && isConversationVerificationError(error)) {
+      return host.failSegment(job, segment, signal);
+    }
+    if (typeof (host as Host).failOrSwitchProvider === 'function') {
+      return (host as Host).failOrSwitchProvider(job, segment, signal);
+    }
     return host.failSegment(job, segment, signal);
   }
 }

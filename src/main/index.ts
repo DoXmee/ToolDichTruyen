@@ -61,6 +61,16 @@ async function bootstrap(): Promise<void> {
     headless: false,
     executablePath: process.env.CHATGPT_BROWSER_EXECUTABLE?.trim() || undefined,
   });
+  const qwenAdapter = new ChatGptWebAdapter({
+    provider: "qwen",
+    profileDirectory: path.join(dataDirectory, "qwen-browser-profile"),
+    baseUrl: process.env.QWEN_BASE_URL?.trim() || "https://chat.qwen.ai/",
+    headless: false,
+    executablePath:
+      process.env.QWEN_BROWSER_EXECUTABLE?.trim()
+      || process.env.CHATGPT_BROWSER_EXECUTABLE?.trim()
+      || undefined,
+  });
   const kimiAdapter = new ChatGptWebAdapter({
     provider: "kimi",
     profileDirectory: path.join(dataDirectory, "kimi-browser-profile"),
@@ -94,6 +104,7 @@ async function bootstrap(): Promise<void> {
   chatGpt = new AiProviderManager({
     initialProvider: await persistence.getAiProvider(),
     chatgpt: chatGptAdapter,
+    qwen: qwenAdapter,
     kimi: kimiAdapter,
     deepseek: deepSeekAdapter,
     gemini: geminiAdapter,
@@ -105,8 +116,9 @@ async function bootstrap(): Promise<void> {
   // saved account of its bot, so nobody has to sign in again.
   for (const [provider, label] of [
     ["chatgpt", "Tài khoản 1"],
-    ["kimi", "Tài khoản 1"],
+    ["qwen", "Tài khoản 1"],
     ["deepseek", "Tài khoản 1"],
+    ["kimi", "Tài khoản 1"],
     ["gemini", "Tài khoản 1"],
   ] as const) {
     await chatGpt.adoptProfile(provider, label).catch(() => undefined);

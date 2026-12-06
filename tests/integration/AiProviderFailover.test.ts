@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { QwenQuotaExceededError, QwenRateLimitError } from '../../src/main/chatgpt/qwenModel'
 import { TranslationJobRunner, type TranslationEvent } from '../../src/main/translation/TranslationJobRunner'
 import type { AiProvider, TranslationValidationResult } from '../../src/shared/types'
 
@@ -91,7 +92,7 @@ describe('automatic AI provider failover', () => {
 
     await runner.start({
       source: 'one segment', promptMode: 'modern', resolvedPrompt: 'BASE',
-      aiProvider: 'chatgpt', settings: { maxRetries: 2 },
+      aiProvider: 'chatgpt', allowedAiProviders: ['chatgpt', 'kimi'], settings: { maxRetries: 2 },
     })
     await completed
 
@@ -121,7 +122,7 @@ describe('automatic AI provider failover', () => {
 
     await runner.start({
       source: 'one segment', promptMode: 'modern', resolvedPrompt: 'BASE',
-      aiProvider: 'chatgpt', settings: { maxRetries: 1 },
+      aiProvider: 'chatgpt', allowedAiProviders: ['chatgpt', 'kimi'], settings: { maxRetries: 1 },
     })
     await completed
 
@@ -149,7 +150,7 @@ describe('automatic AI provider failover', () => {
 
     await runner.start({
       source: 'one segment', promptMode: 'modern', resolvedPrompt: 'BASE',
-      aiProvider: 'chatgpt', settings: { maxRetries: 0 },
+      aiProvider: 'chatgpt', allowedAiProviders: ['chatgpt', 'kimi'], settings: { maxRetries: 0 },
     })
     await completed
 
@@ -184,7 +185,7 @@ describe('automatic AI provider failover', () => {
 
     await runner.start({
       source: 'one segment', promptMode: 'modern', resolvedPrompt: 'BASE',
-      aiProvider: 'chatgpt', settings: { maxRetries: 0 },
+      aiProvider: 'chatgpt', allowedAiProviders: ['chatgpt', 'kimi'], settings: { maxRetries: 0 },
     })
     await completed
 
@@ -225,6 +226,7 @@ describe('automatic AI provider failover', () => {
       promptMode: 'modern',
       resolvedPrompt: 'BASE',
       aiProvider: 'chatgpt',
+      allowedAiProviders: ['chatgpt', 'kimi'],
       settings: { maxRetries: 0 },
     })
     await completed
@@ -269,6 +271,7 @@ describe('automatic AI provider failover', () => {
       promptMode: 'modern',
       resolvedPrompt: 'BASE',
       aiProvider: 'chatgpt',
+      allowedAiProviders: ['chatgpt', 'kimi'],
       settings: { maxRetries: 0 },
     })
     await completed
@@ -391,6 +394,7 @@ describe('automatic AI provider failover', () => {
       promptMode: 'modern',
       resolvedPrompt: 'BASE',
       aiProvider: 'deepseek',
+      allowedAiProviders: ['deepseek', 'chatgpt'],
       settings: { maxRetries: 0, responseTimeoutMs: 1_200_000 },
     })
     await completed
@@ -476,7 +480,7 @@ describe('automatic AI provider failover', () => {
 
     await runner.start({
       source: 'one segment', promptMode: 'modern', resolvedPrompt: 'BASE',
-      aiProvider: 'chatgpt', settings: { maxRetries: 0 },
+      aiProvider: 'chatgpt', allowedAiProviders: ['chatgpt', 'kimi'], settings: { maxRetries: 0 },
     })
     await completed
 
@@ -507,7 +511,7 @@ describe('automatic AI provider failover', () => {
     })
     const { jobId } = await firstRunner.start({
       source: 'one segment', promptMode: 'modern', resolvedPrompt: 'BASE',
-      aiProvider: 'chatgpt', settings: { maxRetries: 0 },
+      aiProvider: 'chatgpt', allowedAiProviders: ['chatgpt', 'kimi'], settings: { maxRetries: 0 },
     })
     await kimiEntered
     const pausing = firstRunner.pause(jobId)
@@ -682,5 +686,194 @@ describe('automatic AI provider failover', () => {
     expect(sends.at(-1)).toBe('chatgpt')
     expect(reloadForRecovery).not.toHaveBeenCalled()
     expect(restartForRecovery).not.toHaveBeenCalled()
+  })
+
+  it('rotates through all 5 providers in exact order chatgpt -> qwen -> deepseek -> kimi -> gemini', async () => {
+    let provider: AiProvider = 'chatgpt'
+    const sends: AiProvider[] = []
+    const runner = new TranslationJobRunner({
+      chatGpt: {
+        selectProvider: vi.fn(async (next) => { provider = next }),
+        ensureReady: vi.fn(async () => undefined),
+        startNewConversation: vi.fn(async () => undefined),
+        sendAndWait: vi.fn(async () => {
+          sends.push(provider)
+          return provider === 'gemini' ? 'OK-GEMINI' : `BAD-${provider.toUpperCase()}`
+        }),
+        cancelGeneration: vi.fn(async () => undefined),
+      },
+      persistence: createPersistence(),
+      chunker: () => chunks(1),
+      validator: (_source, candidate) => validation(candidate),
+    })
+    const completed = waitForEvent(runner, (event) => event.type === 'job-completed')
+
+    await runner.start({
+      source: 'one segment',
+      promptMode: 'modern',
+      resolvedPrompt: 'BASE',
+      aiProvider: 'chatgpt',
+      allowedAiProviders: ['chatgpt', 'qwen', 'deepseek', 'kimi', 'gemini'],
+      settings: { maxRetries: 0 },
+    })
+    await completed
+
+    expect(sends).toEqual(['chatgpt', 'qwen', 'deepseek', 'kimi', 'gemini'])
+  })
+
+  it('uses Fast (reasoning=false) on Qwen ordinary batches and Thinking (reasoning=true) on hard localized-Han repair', async () => {
+    let provider: AiProvider = 'qwen'
+    const calls: Array<{ provider: AiProvider; reasoning: boolean | undefined; repair: boolean }> = []
+    const runner = new TranslationJobRunner({
+      chatGpt: {
+        selectProvider: vi.fn(async (next) => { provider = next }),
+        ensureReady: vi.fn(async () => undefined),
+        startNewConversation: vi.fn(async () => undefined),
+        sendAndWait: vi.fn(async (prompt: string, options) => {
+          const repair = prompt.includes('<CAU_CAN_SUA')
+          calls.push({ provider, reasoning: options?.reasoning, repair })
+          if (!repair) return 'Hắn lạnh lùng 沉寂 nhìn về phía trước.'
+          const targetId = prompt.match(/<CAU_CAN_SUA id="([^"]+)"/u)?.[1] ?? ''
+          return `<CAU_DA_SUA id="${targetId}">Hắn lạnh lùng trầm mặc nhìn về phía trước.</CAU_DA_SUA>`
+        }),
+        cancelGeneration: vi.fn(async () => undefined),
+      },
+      persistence: createPersistence(),
+      chunker: () => chunks(1),
+      validator: (_source, candidate) => {
+        const position = candidate.indexOf('沉')
+        if (position < 0) return validation(`OK-${candidate}`)
+        return {
+          valid: false,
+          issues: [{ code: 'han_remaining', severity: 'error', message: 'Bản dịch còn 2 ký tự Hán.' }],
+          hanCharacters: [{ start: position, end: position + 2, character: '沉寂', line: 1, column: position + 1 }],
+          metrics: {
+            sourceCharacters: 100,
+            translatedCharacters: candidate.length,
+            sourceHanCharacters: 10,
+            remainingHanCharacters: 2,
+            lengthRatio: 1,
+          },
+        }
+      },
+    })
+    const completed = waitForEvent(runner, (event) => event.type === 'job-completed')
+
+    await runner.start({
+      source: 'one segment',
+      promptMode: 'modern',
+      resolvedPrompt: 'BASE',
+      aiProvider: 'qwen',
+      allowedAiProviders: ['qwen'],
+      settings: { maxRetries: 0 },
+    })
+    await completed
+
+    expect(calls).toEqual([
+      { provider: 'qwen', reasoning: false, repair: false },
+      { provider: 'qwen', reasoning: true, repair: true },
+    ])
+  })
+
+  it('immediately fails over Qwen to DeepSeek when Qwen daily quota is exhausted', async () => {
+    let provider: AiProvider = 'qwen'
+    const sends: AiProvider[] = []
+    const reloadForRecovery = vi.fn(async () => undefined)
+    const runner = new TranslationJobRunner({
+      chatGpt: {
+        selectProvider: vi.fn(async (next) => { provider = next }),
+        ensureReady: vi.fn(async () => undefined),
+        startNewConversation: vi.fn(async () => undefined),
+        sendAndWait: vi.fn(async () => {
+          sends.push(provider)
+          if (provider === 'qwen') {
+            throw new QwenQuotaExceededError(
+              'Qwen AI đã hết hạn mức sử dụng hiện tại hôm nay. Hãy đổi tài khoản hoặc AI khác.',
+            )
+          }
+          return 'OK-DEEPSEEK'
+        }),
+        cancelGeneration: vi.fn(async () => undefined),
+        reloadForRecovery,
+      },
+      persistence: createPersistence(),
+      chunker: () => chunks(1),
+      validator: (_source, candidate) => validation(candidate),
+    })
+    const completed = waitForEvent(runner, (event) => event.type === 'job-completed')
+
+    await runner.start({
+      source: 'one segment',
+      promptMode: 'modern',
+      resolvedPrompt: 'BASE',
+      aiProvider: 'qwen',
+      allowedAiProviders: ['qwen', 'deepseek'],
+      settings: { maxRetries: 2 },
+    })
+    await completed
+
+    expect(sends).toEqual(['qwen', 'deepseek'])
+    expect(reloadForRecovery).not.toHaveBeenCalled()
+  })
+
+  it('skips page reload and applies RPM cooldown backoff on Qwen 429 rate-limit before retrying', async () => {
+    let attempts = 0
+    const reloadForRecovery = vi.fn(async () => undefined)
+    const restartForRecovery = vi.fn(async () => undefined)
+    const runner = new TranslationJobRunner({
+      chatGpt: {
+        selectProvider: vi.fn(async () => undefined),
+        ensureReady: vi.fn(async () => undefined),
+        startNewConversation: vi.fn(async () => undefined),
+        sendAndWait: vi.fn(async () => {
+          attempts += 1
+          if (attempts === 1) {
+            throw new QwenRateLimitError(
+              'Qwen AI báo giới hạn tần suất (HTTP 429 / quá nhiều yêu cầu mỗi phút). Tool sẽ chờ hạ nhiệt rồi thử lại.',
+              15_000,
+            )
+          }
+          return 'OK-QWEN-AFTER-COOLDOWN'
+        }),
+        cancelGeneration: vi.fn(async () => undefined),
+        reloadForRecovery,
+        restartForRecovery,
+      },
+      persistence: createPersistence(),
+      chunker: () => chunks(1),
+      validator: (_source, candidate) => validation(candidate),
+    })
+
+    let done = false
+    const unsubscribe = runner.onEvent((event) => {
+      if (event.type === 'job-completed') done = true
+    })
+    vi.useFakeTimers()
+    try {
+      const { jobId } = await runner.start({
+        source: 'one segment',
+        promptMode: 'modern',
+        resolvedPrompt: 'BASE',
+        aiProvider: 'qwen',
+        allowedAiProviders: ['qwen'],
+        settings: { maxRetries: 1 },
+      })
+      await vi.waitFor(() => {
+        expect(attempts).toBe(1)
+      })
+      await vi.advanceTimersByTimeAsync(15_500)
+      await vi.waitFor(() => {
+        expect(done).toBe(true)
+      })
+
+      expect(attempts).toBe(2)
+      expect(reloadForRecovery).not.toHaveBeenCalled()
+      expect(restartForRecovery).not.toHaveBeenCalled()
+      const job = await runner.get(jobId)
+      expect(job.activityLog?.some((entry) => entry.message.includes('chu kỳ chống giới hạn RPM'))).toBe(true)
+    } finally {
+      unsubscribe()
+      vi.useRealTimers()
+    }
   })
 })

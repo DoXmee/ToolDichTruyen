@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { BrowserContext, Page } from "playwright-core";
 import {
+  closeSurplusContextPages,
   configureOptimizedBrowserContext,
   normalizeEdgeProfilePreferences,
   OPTIMIZED_EDGE_STORY_CRAWL_ARGS,
@@ -278,21 +279,64 @@ async function snapshot(
 export class PlaywrightPageClient implements StoryPageClient {
   private page?: Page;
   private lastNavigation?: { requestedUrl: string; status?: number };
+  private readonly trackedPages = new WeakSet<Page>();
 
   public constructor(
     private readonly context: BrowserContext,
     private readonly networkGuard = new StoryNetworkGuard(),
   ) {}
 
+  private async ensurePage(): Promise<Page> {
+    if (this.page) {
+      const closed = typeof this.page.isClosed === "function" && this.page.isClosed();
+      if (!closed) return this.page;
+      this.page = undefined;
+      this.lastNavigation = undefined;
+    }
+
+    const availablePages = typeof this.context.pages === "function"
+      ? this.context.pages().filter((candidate) => typeof candidate.isClosed !== "function" || !candidate.isClosed())
+      : [];
+    const existing = availablePages[0];
+    let page: Page;
+    if (existing) {
+      page = existing;
+    } else {
+      const optCtx = this.context as OptimizedBrowserContext;
+      const wasExempt = Boolean(optCtx.__creatingObserverPage);
+      optCtx.__creatingObserverPage = true;
+      try {
+        page = await this.context.newPage();
+      } finally {
+        optCtx.__creatingObserverPage = wasExempt;
+      }
+    }
+
+    if (availablePages.length > 1) {
+      await closeSurplusContextPages(this.context as OptimizedBrowserContext, page).catch(() => undefined);
+    }
+
+    this.page = page;
+    if (!this.trackedPages.has(page)) {
+      this.trackedPages.add(page);
+      this.trackMainFrameResponses(page);
+      if (typeof page.on === "function") {
+        page.on("close", () => {
+          if (this.page === page) {
+            this.page = undefined;
+            this.lastNavigation = undefined;
+          }
+        });
+      }
+    }
+    return page;
+  }
+
   public async visit(url: string, signal?: AbortSignal): Promise<StoryPageSnapshot> {
     if (signal?.aborted) throw abortError(signal);
     await this.networkGuard.assert(url, "navigation");
     this.networkGuard.clearNavigationFailure();
-    if (!this.page) {
-      this.page = await this.context.newPage();
-      this.trackMainFrameResponses(this.page);
-    }
-    const page = this.page;
+    const page = await this.ensurePage();
     // Install the requested-URL ownership before goto. Playwright emits the
     // main-document response before goto resolves, so the response listener
     // can safely associate both the initial response and a later Cloudflare
